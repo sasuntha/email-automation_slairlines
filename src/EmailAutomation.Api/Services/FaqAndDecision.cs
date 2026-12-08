@@ -1,0 +1,175 @@
+using EmailAutomation.Configuration;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using EmailAutomation.Data;
+using EmailAutomation.Domain;
+using Microsoft.EntityFrameworkCore;
+
+namespace EmailAutomation.Services;
+
+public sealed record FaqMatchResult(bool Accepted, FaqQuestion? Faq, AutomationRule? Rule, decimal Score, decimal Margin, string? FailedStep);
+
+public class FaqMatchingService(AppDbContext db)
+{
+    private static readonly HashSet<string> StopWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "is", "are", "be", "my", "i", "you", "your",
+        "can", "could", "would", "do", "does", "it", "with", "at", "by", "from", "as", "that", "this", "have", "has",
+        "please", "hi", "hello", "dear", "sir", "madam", "thank", "thanks", "regards", "me", "what", "how", "when", "where"
+    };
+
+    public async Task<FaqMatchResult> MatchAsync(Email email, EmailClassification cls, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var candidates = await db.FaqQuestions
+            .Include(q => q.Category).Include(q => q.Examples)
+            .Where(q => q.CategoryId == cls.CategoryId && q.LanguageCode == cls.Language &&
+                        q.IsActive && q.ApprovalStatus == ApprovalStatus.Approved &&
+                        q.EffectiveFrom <= now && (q.EffectiveTo == null || q.EffectiveTo > now))
+            .ToListAsync(ct);
+
+        if (candidates.Count == 0)
+            return await SaveAsync(email, null, null, 0, 0, "no-candidate", ct);
+
+        var text = HtmlText.StripQuotedHistory(HtmlText.ToPlainText(email.BodyText)) + " " + email.Subject;
+        var query = Tokenize(text);
+        var eligible = new List<FaqQuestion>();
+        string? blockedStep = null;
+        FaqQuestion? blockedFaq = null;
+
+        foreach (var faq in candidates)
+        {
+            var exclusions = ReadJsonArray(faq.ExclusionConditions);
+            if (exclusions.Any(e => text.Contains(e, StringComparison.OrdinalIgnoreCase)))
+            { blockedStep ??= "exclusion-condition"; blockedFaq ??= faq; continue; }
+
+            if (ReadJsonArray(faq.ApplicabilityConditions).Count > 0)
+            { blockedStep ??= "applicability-unconfirmed"; blockedFaq ??= faq; continue; }
+
+            if (ReadJsonArray(faq.RequiredInformation).Count > 0)
+            { blockedStep ??= "required-information-missing"; blockedFaq ??= faq; continue; }
+
+            eligible.Add(faq);
+        }
+
+        if (eligible.Count == 0)
+            return await SaveAsync(email, blockedFaq, null, 0, 0, blockedStep ?? "no-candidate", ct);
+
+        var scored = new List<(FaqQuestion Faq, decimal Score)>();
+        foreach (var faq in eligible)
+        {
+            var docTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var example in faq.Examples) docTokens.UnionWith(Tokenize(example.ExampleText));
+            docTokens.UnionWith(Tokenize(faq.CanonicalQuestion));
+            var overlap = query.Count(t => docTokens.Contains(t));
+            var score = query.Count == 0 ? 0 : (decimal)overlap / Math.Min(query.Count, docTokens.Count);
+            scored.Add((faq, score));
+        }
+
+        var ordered = scored.OrderByDescending(x => x.Score).ToList();
+        var best = ordered[0];
+        var second = ordered.Count > 1 ? ordered[1].Score : 0;
+        var margin = best.Score - second;
+
+        var rule = await db.AutomationRules.FirstOrDefaultAsync(r => r.CategoryId == cls.CategoryId && r.LanguageCode == cls.Language, ct);
+        var minScore = rule?.MinMatchScore ?? 0.80m;
+        if (best.Score < minScore)
+            return await SaveAsync(email, best.Faq, rule, best.Score, margin, "match-below-threshold", ct);
+        if (margin < 0.05m)
+            return await SaveAsync(email, best.Faq, rule, best.Score, margin, "ambiguous-match", ct);
+
+        return await SaveAsync(email, best.Faq, rule, best.Score, margin, null, ct);
+    }
+
+    private async Task<FaqMatchResult> SaveAsync(Email email, FaqQuestion? faq, AutomationRule? rule, decimal score, decimal margin, string? failed, CancellationToken ct)
+    {
+        db.FaqMatches.Add(new FaqMatch
+        {
+            EmailId = email.Id, FaqId = faq?.FaqId ?? 0, FaqVersion = faq?.Version ?? 0,
+            MatchScore = score, MarginToNext = margin, Accepted = failed is null, FailedStep = failed
+        });
+        await db.SaveChangesAsync(ct);
+        return new FaqMatchResult(failed is null, faq, rule, score, margin, failed);
+    }
+
+    private static List<string> Tokenize(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return new List<string>();
+        return Regex.Matches(text.ToLowerInvariant(), @"[\p{L}\p{N}']+")
+            .Select(m => m.Value.Trim('\''))
+            .Where(w => w.Length > 2 && !StopWords.Contains(w))
+            .ToList();
+    }
+
+    public static List<string> ReadJsonArray(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json) || json == "[]") return new List<string>();
+        try
+        {
+            return JsonSerializer.Deserialize<List<string>>(json) ?? new List<string>();
+        }
+        catch (JsonException) { return new List<string>(); }
+    }
+}
+
+public class DecisionEngine(AppDbContext db, SettingsService settings, Microsoft.Extensions.Options.IOptions<AutomationOptions> options)
+{
+    public async Task<ReplyDecision> DecideAsync(Email email, EmailClassification cls, FaqMatchResult match, CancellationToken ct)
+    {
+        var paused = await settings.IsPausedAsync();
+        var mode = await settings.ModeAsync();
+        var rule = match.Rule ?? await db.AutomationRules.FirstOrDefaultAsync(r => r.CategoryId == cls.CategoryId && r.LanguageCode == cls.Language, ct);
+        var minConfidence = rule?.MinClassificationConfidence ?? 0.90m;
+        var minMatch = rule?.MinMatchScore ?? 0.80m;
+
+        var today = DateTime.UtcNow.Date;
+        var senderAutoRepliesToday = await db.OutgoingReplies
+            .CountAsync(r => r.ReplyType == ReplyType.Auto && r.Email!.SenderAddress == email.SenderAddress && r.CreatedAt >= today, ct);
+        var emailAlreadyReplied = await db.OutgoingReplies.AnyAsync(r => r.EmailId == email.Id && r.ReplyType == ReplyType.Auto, ct);
+
+        var checks = new
+        {
+            preFiltersPassed = !email.IsAutoGenerated && !email.IsSuppressed,
+            automationPaused = paused,
+            categoryAutomationEnabled = rule?.AutoReplyEnabled == true,
+            languageSupported = match.Accepted,
+            classificationPassed = cls.ConfidenceScore >= minConfidence,
+            faqMatchPassed = match.Accepted && match.Score >= minMatch,
+            singleIntent = !cls.MultipleIntents && !cls.HumanReviewSignal,
+            urgent = cls.Urgency == Priority.Urgent || cls.TravelWithinWindow,
+            transactional = cls.RequestsTransaction,
+            sensitive = cls.SensitiveContent,
+            requiredInformationPresent = match.Accepted,
+            withinReplyLimits = !emailAlreadyReplied && senderAutoRepliesToday < await settings.DailyReplyLimitAsync(),
+            mode,
+            thresholds = new { classification = minConfidence, match = minMatch }
+        };
+
+        var decision = DecisionType.AutoReply;
+        var reason = "ALL_CHECKS_PASSED";
+        if (checks.preFiltersPassed is false) { decision = DecisionType.Ignore; reason = "PRE_FILTER_FAILED"; }
+        else if (paused) { decision = DecisionType.Hold; reason = "AUTOMATION_PAUSED"; }
+        else if (mode.Equals("Shadow", StringComparison.OrdinalIgnoreCase)) { decision = DecisionType.Escalate; reason = "SHADOW_MODE"; }
+        else if (mode.Equals("HumanApprovedDrafts", StringComparison.OrdinalIgnoreCase)) { decision = DecisionType.Escalate; reason = "DRAFT_APPROVAL_REQUIRED"; }
+        else if (!checks.categoryAutomationEnabled) { decision = DecisionType.Escalate; reason = "CATEGORY_NOT_ENABLED"; }
+        else if (!checks.classificationPassed) { decision = DecisionType.Escalate; reason = "LOW_CONFIDENCE"; }
+        else if (!checks.faqMatchPassed) { decision = DecisionType.Escalate; reason = match.FailedStep ?? "NO_SAFE_MATCH"; }
+        else if (checks.urgent) { decision = DecisionType.Escalate; reason = "URGENT"; }
+        else if (checks.transactional) { decision = DecisionType.Escalate; reason = "TRANSACTIONAL_REQUEST"; }
+        else if (checks.sensitive) { decision = DecisionType.Escalate; reason = "SENSITIVE_CONTENT"; }
+        else if (!checks.singleIntent) { decision = DecisionType.Escalate; reason = cls.MultipleIntents ? "MULTIPLE_INTENTS" : "HUMAN_REVIEW_SIGNAL"; }
+        else if (!checks.withinReplyLimits) { decision = DecisionType.Escalate; reason = "REPLY_LIMIT_REACHED"; }
+        else if (match.Faq is null) { decision = DecisionType.Escalate; reason = "NO_SAFE_MATCH"; }
+
+        var record = new ReplyDecision
+        {
+            EmailId = email.Id, Decision = decision, ReasonCode = reason,
+            ChecksJson = JsonSerializer.Serialize(checks), PolicyVersion = options.Value.PolicyVersion,
+            FaqId = decision == DecisionType.AutoReply ? match.Faq!.FaqId : null,
+            FaqVersion = decision == DecisionType.AutoReply ? match.Faq!.Version : null
+        };
+        db.ReplyDecisions.Add(record);
+        await db.SaveChangesAsync(ct);
+        return record;
+    }
+}

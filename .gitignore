@@ -1,0 +1,13 @@
+skills/
+node_modules/
+.env
+.dotnet/
+**/bin/
+**/obj/
+node_modules/
+dist/
+*.db
+*.db-wal
+*.db-shm
+tool-results/
+storage/
