@@ -94,7 +94,7 @@ public static class KnowledgeEndpoints
         }).RequireAuthorization("KbWrite");
 
         app.MapPost("/api/faqs/{id:long}/approve", async (long id, ClaimsPrincipal user, AppDbContext db,
-            SettingsService settings, AuditService audit, CancellationToken ct) =>
+            SettingsService settings, AuditService audit, EmbeddingService embeddings, ILoggerFactory loggers, CancellationToken ct) =>
         {
             var faq = await db.FaqQuestions.FirstOrDefaultAsync(x => x.Id == id, ct);
             if (faq is null) return ApiError.Result("NOT_FOUND", "FAQ not found.", 404);
@@ -112,7 +112,16 @@ public static class KnowledgeEndpoints
             await db.SaveChangesAsync(ct);
             await settings.IncrementKnowledgeBaseVersionAsync(actor);
             await audit.WriteAsync(actor, "FAQ_APPROVED", "Faq", faq.Id, null, $"{faq.FaqId} v{faq.Version}");
-            return Results.Ok(new { id = faq.Id, status = faq.ApprovalStatus.ToString(), effectiveFrom = faq.EffectiveFrom });
+
+            // Approved versions are immutable, so embeddings are created once, here. If this fails the FAQ is still approved;
+            // matching falls back to keyword scoring until POST /api/faqs/embeddings/backfill is run.
+            var embeddingsIndexed = 0;
+            try { embeddingsIndexed = await embeddings.IndexQuestionAsync(faq, ct); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                loggers.CreateLogger("Knowledge").LogWarning(ex, "Could not index embeddings for FAQ {FaqId} v{Version}", faq.FaqId, faq.Version);
+            }
+            return Results.Ok(new { id = faq.Id, status = faq.ApprovalStatus.ToString(), effectiveFrom = faq.EffectiveFrom, embeddingsIndexed });
         }).RequireAuthorization("KbApprove");
 
         app.MapPost("/api/faqs/{id:long}/retire", async (long id, ClaimsPrincipal user, AppDbContext db, SettingsService settings, AuditService audit, CancellationToken ct) =>
@@ -126,6 +135,15 @@ public static class KnowledgeEndpoints
             await audit.WriteAsync(user.Identity?.Name, "FAQ_RETIRED", "Faq", faq.Id, null, $"{faq.FaqId} v{faq.Version}");
             return Results.Ok(new { status = faq.ApprovalStatus.ToString() });
         }).RequireAuthorization("KbApprove");
+
+        app.MapPost("/api/faqs/embeddings/backfill", async (ClaimsPrincipal user, EmbeddingService embeddings, AuditService audit, CancellationToken ct) =>
+        {
+            if (!embeddings.IsConfigured)
+                return ApiError.Result("NOT_CONFIGURED", "No AI key is configured, so embeddings cannot be created.", 409);
+            var indexed = await embeddings.BackfillAsync(ct);
+            await audit.WriteAsync(user.Identity?.Name, "FAQ_EMBEDDINGS_BACKFILLED", "Faq", 0, null, $"{indexed} versions, model {embeddings.Model}");
+            return Results.Ok(new { indexed, model = embeddings.Model });
+        }).RequireAuthorization("AdminOnly");
 
         app.MapGet("/api/categories", async (AppDbContext db, CancellationToken ct) =>
         {

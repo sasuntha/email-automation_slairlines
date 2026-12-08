@@ -7,9 +7,10 @@ using Microsoft.EntityFrameworkCore;
 
 namespace EmailAutomation.Services;
 
-public sealed record FaqMatchResult(bool Accepted, FaqQuestion? Faq, AutomationRule? Rule, decimal Score, decimal Margin, string? FailedStep);
+public sealed record FaqMatchResult(bool Accepted, FaqQuestion? Faq, AutomationRule? Rule, decimal Score, decimal Margin, string? FailedStep,
+    decimal? Threshold = null);
 
-public class FaqMatchingService(AppDbContext db)
+public class FaqMatchingService(AppDbContext db, EmbeddingService embeddings, Microsoft.Extensions.Options.IOptions<AutomationOptions> automation)
 {
     private static readonly HashSet<string> StopWords = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -55,41 +56,76 @@ public class FaqMatchingService(AppDbContext db)
         if (eligible.Count == 0)
             return await SaveAsync(email, blockedFaq, null, 0, 0, blockedStep ?? "no-candidate", ct);
 
-        var scored = new List<(FaqQuestion Faq, decimal Score)>();
-        foreach (var faq in eligible)
-        {
-            var docTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var example in faq.Examples) docTokens.UnionWith(Tokenize(example.ExampleText));
-            docTokens.UnionWith(Tokenize(faq.CanonicalQuestion));
-            var overlap = query.Count(t => docTokens.Contains(t));
-            var score = query.Count == 0 ? 0 : (decimal)overlap / Math.Min(query.Count, docTokens.Count);
-            scored.Add((faq, score));
-        }
+        var lexical = eligible.ToDictionary(f => f.Id, f => LexicalScore(query, f));
+        var semantic = await SemanticScoresAsync(email, eligible, ct);
+        var useEmbeddings = semantic is not null;
+        var scores = semantic ?? lexical;
+        var method = useEmbeddings ? $"Embedding:{embeddings.Model}" : "Lexical";
 
-        var ordered = scored.OrderByDescending(x => x.Score).ToList();
+        var ordered = eligible.Select(f => (Faq: f, Score: scores[f.Id])).OrderByDescending(x => x.Score).ToList();
         var best = ordered[0];
         var second = ordered.Count > 1 ? ordered[1].Score : 0;
         var margin = best.Score - second;
+        var bestLexical = lexical[best.Faq.Id];
 
         var rule = await db.AutomationRules.FirstOrDefaultAsync(r => r.CategoryId == cls.CategoryId && r.LanguageCode == cls.Language, ct);
-        var minScore = rule?.MinMatchScore ?? 0.80m;
+        // Keyword and cosine scores are on different scales, so each method has its own threshold.
+        var minScore = useEmbeddings ? automation.Value.EmbeddingMinSimilarity : rule?.MinMatchScore ?? 0.80m;
+        var minMargin = useEmbeddings ? automation.Value.EmbeddingMinMargin : 0.05m;
         if (best.Score < minScore)
-            return await SaveAsync(email, best.Faq, rule, best.Score, margin, "match-below-threshold", ct);
-        if (margin < 0.05m)
-            return await SaveAsync(email, best.Faq, rule, best.Score, margin, "ambiguous-match", ct);
+            return await SaveAsync(email, best.Faq, rule, best.Score, margin, "match-below-threshold", ct, method, bestLexical, minScore);
+        if (margin < minMargin)
+            return await SaveAsync(email, best.Faq, rule, best.Score, margin, "ambiguous-match", ct, method, bestLexical, minScore);
 
-        return await SaveAsync(email, best.Faq, rule, best.Score, margin, null, ct);
+        return await SaveAsync(email, best.Faq, rule, best.Score, margin, null, ct, method, bestLexical, minScore);
     }
 
-    private async Task<FaqMatchResult> SaveAsync(Email email, FaqQuestion? faq, AutomationRule? rule, decimal score, decimal margin, string? failed, CancellationToken ct)
+    private static decimal LexicalScore(List<string> query, FaqQuestion faq)
+    {
+        var docTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var example in faq.Examples) docTokens.UnionWith(Tokenize(example.ExampleText));
+        docTokens.UnionWith(Tokenize(faq.CanonicalQuestion));
+        if (query.Count == 0 || docTokens.Count == 0) return 0;
+        var overlap = query.Count(t => docTokens.Contains(t));
+        return (decimal)overlap / Math.Min(query.Count, docTokens.Count);
+    }
+
+    /// <summary>
+    /// Best cosine similarity per FAQ (its canonical question and examples), or null when embeddings cannot be used:
+    /// not configured, any eligible FAQ has no stored embeddings for the current model, or the email could not be embedded.
+    /// Mixing embedding and keyword scores in one ranking would be meaningless, so the caller falls back to keyword scoring for all candidates.
+    /// </summary>
+    private async Task<Dictionary<long, decimal>?> SemanticScoresAsync(Email email, List<FaqQuestion> eligible, CancellationToken ct)
+    {
+        if (!embeddings.IsConfigured) return null;
+
+        var ids = eligible.Select(f => f.Id).ToList();
+        var model = embeddings.Model;
+        var stored = await db.FaqEmbeddings.AsNoTracking()
+            .Where(e => ids.Contains(e.QuestionId) && e.Model == model)
+            .ToListAsync(ct);
+        var byQuestion = stored.GroupBy(e => e.QuestionId).ToDictionary(g => g.Key, g => g.ToList());
+        if (eligible.Any(f => !byQuestion.ContainsKey(f.Id))) return null;
+
+        var queryVector = await embeddings.EmbedEmailAsync(email, ct);
+        if (queryVector is null) return null;
+
+        return eligible.ToDictionary(
+            f => f.Id,
+            f => VectorMath.ToScore(byQuestion[f.Id].Max(e => VectorMath.Cosine(queryVector, VectorMath.FromBytes(e.Vector)))));
+    }
+
+    private async Task<FaqMatchResult> SaveAsync(Email email, FaqQuestion? faq, AutomationRule? rule, decimal score, decimal margin, string? failed,
+        CancellationToken ct, string method = "Lexical", decimal? lexicalScore = null, decimal? threshold = null)
     {
         db.FaqMatches.Add(new FaqMatch
         {
             EmailId = email.Id, FaqId = faq?.FaqId ?? 0, FaqVersion = faq?.Version ?? 0,
-            MatchScore = score, MarginToNext = margin, Accepted = failed is null, FailedStep = failed
+            MatchScore = score, MarginToNext = margin, Accepted = failed is null, FailedStep = failed,
+            ScoringMethod = method, LexicalScore = lexicalScore, ThresholdApplied = threshold
         });
         await db.SaveChangesAsync(ct);
-        return new FaqMatchResult(failed is null, faq, rule, score, margin, failed);
+        return new FaqMatchResult(failed is null, faq, rule, score, margin, failed, threshold);
     }
 
     private static List<string> Tokenize(string text)
@@ -120,7 +156,7 @@ public class DecisionEngine(AppDbContext db, SettingsService settings, Microsoft
         var mode = await settings.ModeAsync();
         var rule = match.Rule ?? await db.AutomationRules.FirstOrDefaultAsync(r => r.CategoryId == cls.CategoryId && r.LanguageCode == cls.Language, ct);
         var minConfidence = rule?.MinClassificationConfidence ?? 0.90m;
-        var minMatch = rule?.MinMatchScore ?? 0.80m;
+        var minMatch = match.Threshold ?? rule?.MinMatchScore ?? 0.80m;
 
         var today = DateTime.UtcNow.Date;
         var senderAutoRepliesToday = await db.OutgoingReplies

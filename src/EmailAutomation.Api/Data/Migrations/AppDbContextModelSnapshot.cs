@@ -901,6 +901,44 @@ namespace EmailAutomation.Data.Migrations
                     b.ToTable("EscalationRoutingRules");
                 });
 
+            modelBuilder.Entity("EmailAutomation.Domain.FaqEmbedding", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<long>("Id"));
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("Dimensions")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Model")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
+                    b.Property<long>("QuestionId")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("SourceText")
+                        .IsRequired()
+                        .HasMaxLength(1000)
+                        .HasColumnType("nvarchar(1000)");
+
+                    b.Property<byte[]>("Vector")
+                        .IsRequired()
+                        .HasColumnType("varbinary(max)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("QuestionId", "Model");
+
+                    b.ToTable("FaqEmbeddings");
+                });
+
             modelBuilder.Entity("EmailAutomation.Domain.FaqExample", b =>
                 {
                     b.Property<long>("Id")
@@ -953,6 +991,10 @@ namespace EmailAutomation.Data.Migrations
                     b.Property<int>("FaqVersion")
                         .HasColumnType("int");
 
+                    b.Property<decimal?>("LexicalScore")
+                        .HasPrecision(18, 4)
+                        .HasColumnType("decimal(18,4)");
+
                     b.Property<decimal>("MarginToNext")
                         .HasPrecision(18, 4)
                         .HasColumnType("decimal(18,4)");
@@ -963,6 +1005,15 @@ namespace EmailAutomation.Data.Migrations
 
                     b.Property<DateTime>("MatchedAt")
                         .HasColumnType("datetime2");
+
+                    b.Property<string>("ScoringMethod")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("nvarchar(120)");
+
+                    b.Property<decimal?>("ThresholdApplied")
+                        .HasPrecision(18, 4)
+                        .HasColumnType("decimal(18,4)");
 
                     b.HasKey("Id");
 
@@ -1715,6 +1766,15 @@ namespace EmailAutomation.Data.Migrations
                         .IsRequired();
 
                     b.Navigation("Case");
+                });
+
+            modelBuilder.Entity("EmailAutomation.Domain.FaqEmbedding", b =>
+                {
+                    b.HasOne("EmailAutomation.Domain.FaqQuestion", null)
+                        .WithMany()
+                        .HasForeignKey("QuestionId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("EmailAutomation.Domain.FaqExample", b =>

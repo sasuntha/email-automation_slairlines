@@ -212,3 +212,56 @@ public class ReplyTemplateTests
         Assert.StartsWith("<html>", html);
     }
 }
+
+public class VectorMathTests
+{
+    [Fact]
+    public void BytesRoundTripPreservesValues()
+    {
+        var vector = new[] { 0.25f, -1.5f, 0f, 3.1415927f };
+        var restored = VectorMath.FromBytes(VectorMath.ToBytes(vector));
+        Assert.Equal(vector, restored);
+    }
+
+    [Fact]
+    public void CosineOfIdenticalVectorsIsOne() =>
+        Assert.Equal(1d, VectorMath.Cosine(new[] { 1f, 2f, 3f }, new[] { 1f, 2f, 3f }), 6);
+
+    [Fact]
+    public void CosineOfOrthogonalVectorsIsZero() =>
+        Assert.Equal(0d, VectorMath.Cosine(new[] { 1f, 0f }, new[] { 0f, 1f }), 6);
+
+    [Fact]
+    public void CosineIgnoresMagnitude() =>
+        Assert.Equal(1d, VectorMath.Cosine(new[] { 1f, 1f }, new[] { 5f, 5f }), 6);
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(3)]
+    public void CosineIsZeroForEmptyZeroOrMismatchedVectors(int otherLength)
+    {
+        var other = Enumerable.Repeat(1f, otherLength).ToArray();
+        Assert.Equal(0d, VectorMath.Cosine(new[] { 1f, 2f }, other));
+        Assert.Equal(0d, VectorMath.Cosine(new[] { 0f, 0f }, new[] { 1f, 1f }));
+    }
+
+    [Theory]
+    [InlineData(-0.4, 0)]
+    [InlineData(0.123456, 0.1235)]
+    [InlineData(1.0000001, 1)]
+    public void ScoreIsClampedAndRounded(double cosine, double expected) =>
+        Assert.Equal((decimal)expected, VectorMath.ToScore(cosine));
+}
+
+public class NullEmbeddingProviderTests
+{
+    [Fact]
+    public async Task IsNotConfiguredAndReturnsNoVectors()
+    {
+        var provider = new NullEmbeddingProvider();
+        var result = await provider.EmbedAsync(new[] { "refund" }, CancellationToken.None);
+        Assert.False(provider.IsConfigured);
+        Assert.Null(result.Vectors);
+        Assert.Equal("NOT_CONFIGURED", result.ErrorCode);
+    }
+}

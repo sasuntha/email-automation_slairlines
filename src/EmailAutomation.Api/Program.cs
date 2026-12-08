@@ -45,6 +45,15 @@ builder.Services.AddScoped<IClassificationProvider>(sp =>
         : new OpenAiClassificationProvider(http, sp.GetRequiredService<IOptions<AiOptions>>());
 });
 builder.Services.AddHttpClient("ai", client => client.Timeout = TimeSpan.FromSeconds(120));
+builder.Services.AddScoped<IEmbeddingProvider>(sp =>
+{
+    var options = sp.GetRequiredService<IOptions<AiOptions>>().Value;
+    if (options.Provider.Equals("Rules", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(options.ApiKey)
+        || string.IsNullOrWhiteSpace(options.EmbeddingModel))
+        return new NullEmbeddingProvider();
+    return new OpenAiEmbeddingProvider(sp.GetRequiredService<IHttpClientFactory>().CreateClient("ai"), sp.GetRequiredService<IOptions<AiOptions>>());
+});
+builder.Services.AddScoped<EmbeddingService>();
 
 builder.Services.AddScoped<SettingsService>();
 builder.Services.AddScoped<AuditService>();

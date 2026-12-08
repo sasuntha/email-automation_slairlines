@@ -9,6 +9,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<KnowledgeDocument> KnowledgeDocuments => Set<KnowledgeDocument>();
     public DbSet<FaqQuestion> FaqQuestions => Set<FaqQuestion>();
     public DbSet<FaqExample> FaqExamples => Set<FaqExample>();
+    public DbSet<FaqEmbedding> FaqEmbeddings => Set<FaqEmbedding>();
     public DbSet<AnswerTemplate> AnswerTemplates => Set<AnswerTemplate>();
     public DbSet<Case> Cases => Set<Case>();
     public DbSet<CaseParticipant> CaseParticipants => Set<CaseParticipant>();
@@ -62,6 +63,12 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         });
 
         mb.Entity<FaqExample>(e => e.HasIndex(x => new { x.QuestionId, x.LanguageCode }));
+
+        mb.Entity<FaqEmbedding>(e =>
+        {
+            e.HasIndex(x => new { x.QuestionId, x.Model });
+            e.HasOne<FaqQuestion>().WithMany().HasForeignKey(x => x.QuestionId).OnDelete(DeleteBehavior.Cascade);
+        });
 
         mb.Entity<Case>(e =>
         {

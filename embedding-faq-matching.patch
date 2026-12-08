@@ -1,0 +1,931 @@
+From b9ea3eedf19bb99e67ad7a0f43895c8b543e2320 Mon Sep 17 00:00:00 2001
+From: claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 05:00:53 +0000
+Subject: [PATCH] Add embedding-based FAQ matching with keyword fallback
+
+---
+ .env.example                                  |   9 +
+ README.md                                     |  13 +
+ database/sql/00_run_all.sql                   |   1 +
+ database/sql/09_faq_embeddings.sql            |  48 ++++
+ .../Configuration/AppOptions.cs               |  11 +
+ src/EmailAutomation.Api/Data/AppDbContext.cs  |   7 +
+ .../20261208090000_AddFaqEmbeddings.cs        |  81 ++++++
+ .../Migrations/AppDbContextModelSnapshot.cs   |  60 +++++
+ src/EmailAutomation.Api/Domain/Entities.cs    |  22 ++
+ src/EmailAutomation.Api/Domain/Enums.cs       |   2 +-
+ .../Endpoints/KnowledgeEndpoints.cs           |  22 +-
+ src/EmailAutomation.Api/Program.cs            |   9 +
+ .../Services/EmailProcessor.cs                |   2 +-
+ .../Services/EmbeddingService.cs              | 246 ++++++++++++++++++
+ .../Services/FaqAndDecision.cs                |  80 ++++--
+ tests/EmailAutomation.Tests/CoreTests.cs      |  53 ++++
+ 16 files changed, 640 insertions(+), 26 deletions(-)
+ create mode 100644 database/sql/09_faq_embeddings.sql
+ create mode 100644 src/EmailAutomation.Api/Data/Migrations/20261208090000_AddFaqEmbeddings.cs
+ create mode 100644 src/EmailAutomation.Api/Services/EmbeddingService.cs
+
+diff --git a/.env.example b/.env.example
+index 88136c3..710c4cf 100644
+--- a/.env.example
++++ b/.env.example
+@@ -56,3 +56,12 @@ Auth__Audience=api://your-app-client-id
+ Storage__Root=storage
+ # Set true only if you want the local dev ingestion endpoint while Graph is configured.
+ Dev__AllowInbound=false
++
++# --- Embedding FAQ matching (optional) ---------------------------------------
++# Used only when Ai__ApiKey is set and Ai__Provider is not Rules. Without it, FAQ matching uses keyword overlap.
++# Azure OpenAI: the embedding deployment name. OpenAI: the model name.
++Ai__EmbeddingModel=text-embedding-3-small
++Ai__EmbeddingDeployment=text-embedding-3-small
++# Cosine thresholds are NOT calibrated. Measure on labelled emails in Shadow mode before enabling automatic replies.
++Automation__EmbeddingMinSimilarity=0.80
++Automation__EmbeddingMinMargin=0.05
+diff --git a/README.md b/README.md
+index 12784ee..afe3a81 100644
+--- a/README.md
++++ b/README.md
+@@ -139,6 +139,19 @@ Watch it become a case, get classified, matched and escalated in the portal. Wit
+ | `Storage__Root` | Encrypted object-storage root for original HTML bodies |
+ | `Dev__AllowInbound` | Allow `/api/dev/inbound` even when Graph is configured |
+ 
++## FAQ matching: keyword and embedding scoring
++
++Stage 2 scores the email against the approved FAQs of the classified category and language. Two methods exist; the one used is stored in `FaqMatches.ScoringMethod`.
++
++- **Embedding** (when `Ai__ApiKey` is set and the provider is not `Rules`): the canonical question and every example of an approved FAQ version are embedded **once, when the version is approved** (approved versions are immutable). The incoming email is embedded after PII redaction, and each FAQ scores the best cosine similarity across its questions. Vectors are stored in `FaqEmbeddings` and compared in C#, which works on SQL Server 2019+ and SQLite.
++- **Keyword overlap** (fallback): the original scorer. It is used when no AI key is configured, when the embedding call fails, or when any eligible FAQ has no stored embeddings for the current model. Scores of the two methods are never mixed in one ranking.
++
++Each method has its own threshold, because cosine and keyword scores are on different scales: embedding matches use `Automation__EmbeddingMinSimilarity` / `Automation__EmbeddingMinMargin`; keyword matches keep using `AutomationRules.MinMatchScore`. **The embedding defaults are not calibrated.** Run Shadow mode, compare `MatchScore` with `LexicalScore` on labelled emails, then set them per your measured precision.
++
++Existing approved FAQs need embeddings once: `POST /api/faqs/embeddings/backfill` (administrator). New approvals index themselves. If you change `Ai__EmbeddingModel`, run the backfill again; rows for the old model are ignored.
++
++Local SQLite databases are created with `EnsureCreated`, so delete `db/email-automation.db` to pick up the new table and columns. SQL Server is upgraded by the `AddFaqEmbeddings` migration (or `database/sql/09_faq_embeddings.sql` for DBA-managed schemas).
++
+ ## Operating modes
+ 
+ 1. **Shadow** — classify, match and record recommendations; never send. Use this to measure accuracy on live mail.
+diff --git a/database/sql/00_run_all.sql b/database/sql/00_run_all.sql
+index 8b86d92..b289182 100644
+--- a/database/sql/00_run_all.sql
++++ b/database/sql/00_run_all.sql
+@@ -15,3 +15,4 @@
+ :r ".\06_permissions.sql"
+ :r ".\07_ef_history.sql"   -- optional: only when EF Core did NOT create the schema
+ -- :r ".\08_optional.sql"      -- optional hardening; review and uncomment inside the file
++:r ".\09_faq_embeddings.sql"  -- embedding FAQ matching; skip if EF Core manages the schema
+diff --git a/database/sql/09_faq_embeddings.sql b/database/sql/09_faq_embeddings.sql
+new file mode 100644
+index 0000000..2dafbe8
+--- /dev/null
++++ b/database/sql/09_faq_embeddings.sql
+@@ -0,0 +1,48 @@
++/* ============================================================================
++   SriLankan Airlines — AI Email Automation Platform
++   09_faq_embeddings.sql — embedding-based FAQ matching.
++
++   Idempotent. Mirrors EF migration 20261208090000_AddFaqEmbeddings.
++   Run after 01–08 on a DBA-managed database. If EF Core creates/updates the
++   schema (Program.cs calls Database.MigrateAsync), do NOT run this file.
++   ============================================================================ */
++
++/* FaqMatches: record which scoring method produced the score and the threshold the decision engine must apply. */
++IF COL_LENGTH(N'dbo.FaqMatches', N'ScoringMethod') IS NULL
++    ALTER TABLE dbo.FaqMatches ADD [ScoringMethod] nvarchar(120) NOT NULL
++        CONSTRAINT [DF_FaqMatches_ScoringMethod] DEFAULT (N'Lexical');
++GO
++IF COL_LENGTH(N'dbo.FaqMatches', N'LexicalScore') IS NULL
++    ALTER TABLE dbo.FaqMatches ADD [LexicalScore] decimal(18,4) NULL;
++GO
++IF COL_LENGTH(N'dbo.FaqMatches', N'ThresholdApplied') IS NULL
++    ALTER TABLE dbo.FaqMatches ADD [ThresholdApplied] decimal(18,4) NULL;
++GO
++
++/* FaqEmbeddings: one row per canonical question / example of an approved FAQ version. Vector = little-endian float32. */
++IF OBJECT_ID(N'dbo.FaqEmbeddings', N'U') IS NULL
++BEGIN
++    CREATE TABLE dbo.FaqEmbeddings (
++    [Id] bigint NOT NULL IDENTITY(1,1),
++    [QuestionId] bigint NOT NULL,
++    [SourceText] nvarchar(1000) NOT NULL,
++    [Model] nvarchar(100) NOT NULL,
++    [Dimensions] int NOT NULL,
++    [Vector] varbinary(max) NOT NULL,
++    [CreatedAt] datetime2 NOT NULL,
++    CONSTRAINT [PK_FaqEmbeddings] PRIMARY KEY CLUSTERED ([Id]),
++    CONSTRAINT [FK_FaqEmbeddings_FaqQuestions_QuestionId] FOREIGN KEY ([QuestionId]) REFERENCES dbo.FaqQuestions ([Id]) ON DELETE CASCADE
++    );
++END
++GO
++
++IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_FaqEmbeddings_QuestionId_Model' AND object_id = OBJECT_ID(N'dbo.FaqEmbeddings'))
++    CREATE NONCLUSTERED INDEX [IX_FaqEmbeddings_QuestionId_Model] ON dbo.FaqEmbeddings ([QuestionId] ASC, [Model] ASC);
++GO
++
++/* Keep EF's history in step when the schema is DBA-managed but the app still runs MigrateAsync. */
++IF OBJECT_ID(N'dbo.__EFMigrationsHistory', N'U') IS NOT NULL
++   AND NOT EXISTS (SELECT 1 FROM dbo.__EFMigrationsHistory WHERE [MigrationId] = N'20261208090000_AddFaqEmbeddings')
++    INSERT INTO dbo.__EFMigrationsHistory ([MigrationId], [ProductVersion])
++    VALUES (N'20261208090000_AddFaqEmbeddings', N'8.0.11');
++GO
+diff --git a/src/EmailAutomation.Api/Configuration/AppOptions.cs b/src/EmailAutomation.Api/Configuration/AppOptions.cs
+index 96db057..a84b823 100644
+--- a/src/EmailAutomation.Api/Configuration/AppOptions.cs
++++ b/src/EmailAutomation.Api/Configuration/AppOptions.cs
+@@ -33,6 +33,10 @@ public class AiOptions
+     public int CircuitFailureThreshold { get; set; } = 5;
+     public int CircuitOpenSeconds { get; set; } = 60;
+     public string PromptVersion { get; set; } = "slk-classifier-v1";
++    /// <summary>OpenAI model name, or Azure deployment name for embeddings. Empty disables embedding matching.</summary>
++    public string EmbeddingModel { get; set; } = "text-embedding-3-small";
++    public string EmbeddingDeployment { get; set; } = "text-embedding-3-small";
++    public decimal EmbeddingPricePerMillion { get; set; } = 0.02m;
+ }
+ 
+ public class StorageOptions
+@@ -63,6 +67,13 @@ public class AutomationOptions
+     public int LeaseMinutes { get; set; } = 10;
+     public string DefaultMode { get; set; } = "Shadow";
+     public string PolicyVersion { get; set; } = "v1";
++    /// <summary>
++    /// Minimum cosine similarity for an embedding match. NOT CALIBRATED: cosine scores are not on the same scale as the
++    /// keyword score in AutomationRules.MinMatchScore. Measure on labelled emails in Shadow mode before relying on it.
++    /// </summary>
++    public decimal EmbeddingMinSimilarity { get; set; } = 0.80m;
++    /// <summary>Minimum gap between the best and second-best FAQ for an embedding match.</summary>
++    public decimal EmbeddingMinMargin { get; set; } = 0.05m;
+     public Dictionary<string, int> SlaMinutes { get; set; } = new()
+     {
+         ["Urgent"] = 30, ["High"] = 240, ["Normal"] = 480, ["Low"] = 1440
+diff --git a/src/EmailAutomation.Api/Data/AppDbContext.cs b/src/EmailAutomation.Api/Data/AppDbContext.cs
+index 8d7903c..9fc4a03 100644
+--- a/src/EmailAutomation.Api/Data/AppDbContext.cs
++++ b/src/EmailAutomation.Api/Data/AppDbContext.cs
+@@ -9,6 +9,7 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
+     public DbSet<KnowledgeDocument> KnowledgeDocuments => Set<KnowledgeDocument>();
+     public DbSet<FaqQuestion> FaqQuestions => Set<FaqQuestion>();
+     public DbSet<FaqExample> FaqExamples => Set<FaqExample>();
++    public DbSet<FaqEmbedding> FaqEmbeddings => Set<FaqEmbedding>();
+     public DbSet<AnswerTemplate> AnswerTemplates => Set<AnswerTemplate>();
+     public DbSet<Case> Cases => Set<Case>();
+     public DbSet<CaseParticipant> CaseParticipants => Set<CaseParticipant>();
+@@ -63,6 +64,12 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
+ 
+         mb.Entity<FaqExample>(e => e.HasIndex(x => new { x.QuestionId, x.LanguageCode }));
+ 
++        mb.Entity<FaqEmbedding>(e =>
++        {
++            e.HasIndex(x => new { x.QuestionId, x.Model });
++            e.HasOne<FaqQuestion>().WithMany().HasForeignKey(x => x.QuestionId).OnDelete(DeleteBehavior.Cascade);
++        });
++
+         mb.Entity<Case>(e =>
+         {
+             e.HasIndex(x => x.ReferenceNo).IsUnique();
+diff --git a/src/EmailAutomation.Api/Data/Migrations/20261208090000_AddFaqEmbeddings.cs b/src/EmailAutomation.Api/Data/Migrations/20261208090000_AddFaqEmbeddings.cs
+new file mode 100644
+index 0000000..32c991d
+--- /dev/null
++++ b/src/EmailAutomation.Api/Data/Migrations/20261208090000_AddFaqEmbeddings.cs
+@@ -0,0 +1,81 @@
++using System;
++using EmailAutomation.Data;
++using Microsoft.EntityFrameworkCore.Infrastructure;
++using Microsoft.EntityFrameworkCore.Migrations;
++
++#nullable disable
++
++namespace EmailAutomation.Data.Migrations
++{
++    /// <inheritdoc />
++    [DbContext(typeof(AppDbContext))]
++    [Migration("20261208090000_AddFaqEmbeddings")]
++    public partial class AddFaqEmbeddings : Migration
++    {
++        /// <inheritdoc />
++        protected override void Up(MigrationBuilder migrationBuilder)
++        {
++            migrationBuilder.AddColumn<decimal>(
++                name: "LexicalScore",
++                table: "FaqMatches",
++                type: "decimal(18,4)",
++                precision: 18,
++                scale: 4,
++                nullable: true);
++
++            migrationBuilder.AddColumn<string>(
++                name: "ScoringMethod",
++                table: "FaqMatches",
++                type: "nvarchar(120)",
++                maxLength: 120,
++                nullable: false,
++                defaultValue: "Lexical");
++
++            migrationBuilder.AddColumn<decimal>(
++                name: "ThresholdApplied",
++                table: "FaqMatches",
++                type: "decimal(18,4)",
++                precision: 18,
++                scale: 4,
++                nullable: true);
++
++            migrationBuilder.CreateTable(
++                name: "FaqEmbeddings",
++                columns: table => new
++                {
++                    Id = table.Column<long>(type: "bigint", nullable: false)
++                        .Annotation("SqlServer:Identity", "1, 1"),
++                    QuestionId = table.Column<long>(type: "bigint", nullable: false),
++                    SourceText = table.Column<string>(type: "nvarchar(1000)", maxLength: 1000, nullable: false),
++                    Model = table.Column<string>(type: "nvarchar(100)", maxLength: 100, nullable: false),
++                    Dimensions = table.Column<int>(type: "int", nullable: false),
++                    Vector = table.Column<byte[]>(type: "varbinary(max)", nullable: false),
++                    CreatedAt = table.Column<DateTime>(type: "datetime2", nullable: false)
++                },
++                constraints: table =>
++                {
++                    table.PrimaryKey("PK_FaqEmbeddings", x => x.Id);
++                    table.ForeignKey(
++                        name: "FK_FaqEmbeddings_FaqQuestions_QuestionId",
++                        column: x => x.QuestionId,
++                        principalTable: "FaqQuestions",
++                        principalColumn: "Id",
++                        onDelete: ReferentialAction.Cascade);
++                });
++
++            migrationBuilder.CreateIndex(
++                name: "IX_FaqEmbeddings_QuestionId_Model",
++                table: "FaqEmbeddings",
++                columns: new[] { "QuestionId", "Model" });
++        }
++
++        /// <inheritdoc />
++        protected override void Down(MigrationBuilder migrationBuilder)
++        {
++            migrationBuilder.DropTable(name: "FaqEmbeddings");
++            migrationBuilder.DropColumn(name: "LexicalScore", table: "FaqMatches");
++            migrationBuilder.DropColumn(name: "ScoringMethod", table: "FaqMatches");
++            migrationBuilder.DropColumn(name: "ThresholdApplied", table: "FaqMatches");
++        }
++    }
++}
+diff --git a/src/EmailAutomation.Api/Data/Migrations/AppDbContextModelSnapshot.cs b/src/EmailAutomation.Api/Data/Migrations/AppDbContextModelSnapshot.cs
+index 3746272..4d9246b 100644
+--- a/src/EmailAutomation.Api/Data/Migrations/AppDbContextModelSnapshot.cs
++++ b/src/EmailAutomation.Api/Data/Migrations/AppDbContextModelSnapshot.cs
+@@ -901,6 +901,44 @@ namespace EmailAutomation.Data.Migrations
+                     b.ToTable("EscalationRoutingRules");
+                 });
+ 
++            modelBuilder.Entity("EmailAutomation.Domain.FaqEmbedding", b =>
++                {
++                    b.Property<long>("Id")
++                        .ValueGeneratedOnAdd()
++                        .HasColumnType("bigint");
++
++                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<long>("Id"));
++
++                    b.Property<DateTime>("CreatedAt")
++                        .HasColumnType("datetime2");
++
++                    b.Property<int>("Dimensions")
++                        .HasColumnType("int");
++
++                    b.Property<string>("Model")
++                        .IsRequired()
++                        .HasMaxLength(100)
++                        .HasColumnType("nvarchar(100)");
++
++                    b.Property<long>("QuestionId")
++                        .HasColumnType("bigint");
++
++                    b.Property<string>("SourceText")
++                        .IsRequired()
++                        .HasMaxLength(1000)
++                        .HasColumnType("nvarchar(1000)");
++
++                    b.Property<byte[]>("Vector")
++                        .IsRequired()
++                        .HasColumnType("varbinary(max)");
++
++                    b.HasKey("Id");
++
++                    b.HasIndex("QuestionId", "Model");
++
++                    b.ToTable("FaqEmbeddings");
++                });
++
+             modelBuilder.Entity("EmailAutomation.Domain.FaqExample", b =>
+                 {
+                     b.Property<long>("Id")
+@@ -953,6 +991,10 @@ namespace EmailAutomation.Data.Migrations
+                     b.Property<int>("FaqVersion")
+                         .HasColumnType("int");
+ 
++                    b.Property<decimal?>("LexicalScore")
++                        .HasPrecision(18, 4)
++                        .HasColumnType("decimal(18,4)");
++
+                     b.Property<decimal>("MarginToNext")
+                         .HasPrecision(18, 4)
+                         .HasColumnType("decimal(18,4)");
+@@ -964,6 +1006,15 @@ namespace EmailAutomation.Data.Migrations
+                     b.Property<DateTime>("MatchedAt")
+                         .HasColumnType("datetime2");
+ 
++                    b.Property<string>("ScoringMethod")
++                        .IsRequired()
++                        .HasMaxLength(120)
++                        .HasColumnType("nvarchar(120)");
++
++                    b.Property<decimal?>("ThresholdApplied")
++                        .HasPrecision(18, 4)
++                        .HasColumnType("decimal(18,4)");
++
+                     b.HasKey("Id");
+ 
+                     b.HasIndex("EmailId");
+@@ -1717,6 +1768,15 @@ namespace EmailAutomation.Data.Migrations
+                     b.Navigation("Case");
+                 });
+ 
++            modelBuilder.Entity("EmailAutomation.Domain.FaqEmbedding", b =>
++                {
++                    b.HasOne("EmailAutomation.Domain.FaqQuestion", null)
++                        .WithMany()
++                        .HasForeignKey("QuestionId")
++                        .OnDelete(DeleteBehavior.Cascade)
++                        .IsRequired();
++                });
++
+             modelBuilder.Entity("EmailAutomation.Domain.FaqExample", b =>
+                 {
+                     b.HasOne("EmailAutomation.Domain.FaqQuestion", "Question")
+diff --git a/src/EmailAutomation.Api/Domain/Entities.cs b/src/EmailAutomation.Api/Domain/Entities.cs
+index 219bdbd..5813d59 100644
+--- a/src/EmailAutomation.Api/Domain/Entities.cs
++++ b/src/EmailAutomation.Api/Domain/Entities.cs
+@@ -246,9 +246,31 @@ public class FaqMatch
+     public decimal MarginToNext { get; set; }
+     public bool Accepted { get; set; }
+     [MaxLength(80)] public string? FailedStep { get; set; }
++    /// <summary>"Lexical" or "Embedding:&lt;model&gt;". MatchScore is on the scale of this method.</summary>
++    [MaxLength(120)] public string ScoringMethod { get; set; } = "Lexical";
++    /// <summary>Keyword-overlap score of the chosen FAQ, kept alongside embedding scores to compare methods in shadow mode.</summary>
++    public decimal? LexicalScore { get; set; }
++    /// <summary>Minimum score the decision engine must apply to MatchScore (null = use the automation rule).</summary>
++    public decimal? ThresholdApplied { get; set; }
+     public DateTime MatchedAt { get; set; } = DateTime.UtcNow;
+ }
+ 
++/// <summary>
++/// Embedding of the canonical question or one example of an approved FAQ version.
++/// Approved versions are immutable, so these rows are written once, when the version is approved.
++/// </summary>
++public class FaqEmbedding
++{
++    public long Id { get; set; }
++    public long QuestionId { get; set; }
++    [MaxLength(1000)] public string SourceText { get; set; } = default!;
++    [MaxLength(100)] public string Model { get; set; } = default!;
++    public int Dimensions { get; set; }
++    /// <summary>Little-endian float32 values.</summary>
++    public byte[] Vector { get; set; } = default!;
++    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
++}
++
+ public class ReplyDecision
+ {
+     public long Id { get; set; }
+diff --git a/src/EmailAutomation.Api/Domain/Enums.cs b/src/EmailAutomation.Api/Domain/Enums.cs
+index 822dbe8..75944ef 100644
+--- a/src/EmailAutomation.Api/Domain/Enums.cs
++++ b/src/EmailAutomation.Api/Domain/Enums.cs
+@@ -35,7 +35,7 @@ public enum ParticipantRole { Sender, Cc, TravelAgent, AuthorisedRepresentative
+ 
+ public enum AuthorisationStatus { Authorised, CopiedNotAuthorised, Revoked }
+ 
+-public enum AiOperation { Classify, Draft }
++public enum AiOperation { Classify, Draft, Embed }
+ 
+ public enum AiOutcome { Success, InvalidOutput, Refused, Throttled, Timeout, ProviderError, CircuitOpen }
+ 
+diff --git a/src/EmailAutomation.Api/Endpoints/KnowledgeEndpoints.cs b/src/EmailAutomation.Api/Endpoints/KnowledgeEndpoints.cs
+index 8590f66..96474c2 100644
+--- a/src/EmailAutomation.Api/Endpoints/KnowledgeEndpoints.cs
++++ b/src/EmailAutomation.Api/Endpoints/KnowledgeEndpoints.cs
+@@ -94,7 +94,7 @@ public static class KnowledgeEndpoints
+         }).RequireAuthorization("KbWrite");
+ 
+         app.MapPost("/api/faqs/{id:long}/approve", async (long id, ClaimsPrincipal user, AppDbContext db,
+-            SettingsService settings, AuditService audit, CancellationToken ct) =>
++            SettingsService settings, AuditService audit, EmbeddingService embeddings, ILoggerFactory loggers, CancellationToken ct) =>
+         {
+             var faq = await db.FaqQuestions.FirstOrDefaultAsync(x => x.Id == id, ct);
+             if (faq is null) return ApiError.Result("NOT_FOUND", "FAQ not found.", 404);
+@@ -112,7 +112,16 @@ public static class KnowledgeEndpoints
+             await db.SaveChangesAsync(ct);
+             await settings.IncrementKnowledgeBaseVersionAsync(actor);
+             await audit.WriteAsync(actor, "FAQ_APPROVED", "Faq", faq.Id, null, $"{faq.FaqId} v{faq.Version}");
+-            return Results.Ok(new { id = faq.Id, status = faq.ApprovalStatus.ToString(), effectiveFrom = faq.EffectiveFrom });
++
++            // Approved versions are immutable, so embeddings are created once, here. If this fails the FAQ is still approved;
++            // matching falls back to keyword scoring until POST /api/faqs/embeddings/backfill is run.
++            var embeddingsIndexed = 0;
++            try { embeddingsIndexed = await embeddings.IndexQuestionAsync(faq, ct); }
++            catch (Exception ex) when (ex is not OperationCanceledException)
++            {
++                loggers.CreateLogger("Knowledge").LogWarning(ex, "Could not index embeddings for FAQ {FaqId} v{Version}", faq.FaqId, faq.Version);
++            }
++            return Results.Ok(new { id = faq.Id, status = faq.ApprovalStatus.ToString(), effectiveFrom = faq.EffectiveFrom, embeddingsIndexed });
+         }).RequireAuthorization("KbApprove");
+ 
+         app.MapPost("/api/faqs/{id:long}/retire", async (long id, ClaimsPrincipal user, AppDbContext db, SettingsService settings, AuditService audit, CancellationToken ct) =>
+@@ -127,6 +136,15 @@ public static class KnowledgeEndpoints
+             return Results.Ok(new { status = faq.ApprovalStatus.ToString() });
+         }).RequireAuthorization("KbApprove");
+ 
++        app.MapPost("/api/faqs/embeddings/backfill", async (ClaimsPrincipal user, EmbeddingService embeddings, AuditService audit, CancellationToken ct) =>
++        {
++            if (!embeddings.IsConfigured)
++                return ApiError.Result("NOT_CONFIGURED", "No AI key is configured, so embeddings cannot be created.", 409);
++            var indexed = await embeddings.BackfillAsync(ct);
++            await audit.WriteAsync(user.Identity?.Name, "FAQ_EMBEDDINGS_BACKFILLED", "Faq", 0, null, $"{indexed} versions, model {embeddings.Model}");
++            return Results.Ok(new { indexed, model = embeddings.Model });
++        }).RequireAuthorization("AdminOnly");
++
+         app.MapGet("/api/categories", async (AppDbContext db, CancellationToken ct) =>
+         {
+             var items = await db.Categories.OrderBy(c => c.Name).Select(c => new
+diff --git a/src/EmailAutomation.Api/Program.cs b/src/EmailAutomation.Api/Program.cs
+index 9185d2a..a4c7019 100644
+--- a/src/EmailAutomation.Api/Program.cs
++++ b/src/EmailAutomation.Api/Program.cs
+@@ -45,6 +45,15 @@ builder.Services.AddScoped<IClassificationProvider>(sp =>
+         : new OpenAiClassificationProvider(http, sp.GetRequiredService<IOptions<AiOptions>>());
+ });
+ builder.Services.AddHttpClient("ai", client => client.Timeout = TimeSpan.FromSeconds(120));
++builder.Services.AddScoped<IEmbeddingProvider>(sp =>
++{
++    var options = sp.GetRequiredService<IOptions<AiOptions>>().Value;
++    if (options.Provider.Equals("Rules", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(options.ApiKey)
++        || string.IsNullOrWhiteSpace(options.EmbeddingModel))
++        return new NullEmbeddingProvider();
++    return new OpenAiEmbeddingProvider(sp.GetRequiredService<IHttpClientFactory>().CreateClient("ai"), sp.GetRequiredService<IOptions<AiOptions>>());
++});
++builder.Services.AddScoped<EmbeddingService>();
+ 
+ builder.Services.AddScoped<SettingsService>();
+ builder.Services.AddScoped<AuditService>();
+diff --git a/src/EmailAutomation.Api/Services/EmailProcessor.cs b/src/EmailAutomation.Api/Services/EmailProcessor.cs
+index b6fc946..a64e327 100644
+--- a/src/EmailAutomation.Api/Services/EmailProcessor.cs
++++ b/src/EmailAutomation.Api/Services/EmailProcessor.cs
+@@ -121,7 +121,7 @@ public class EmailProcessor(
+             {
+                 var faq = await db.FaqQuestions.FirstOrDefaultAsync(q => q.FaqId == matchResult.FaqId && q.Version == matchResult.FaqVersion, ct);
+                 var rule = await db.AutomationRules.FirstOrDefaultAsync(r => r.CategoryId == classification.CategoryId && r.LanguageCode == classification.Language, ct);
+-                faqResult = new FaqMatchResult(matchResult.Accepted, faq, rule, matchResult.MatchScore, matchResult.MarginToNext, matchResult.FailedStep);
++                faqResult = new FaqMatchResult(matchResult.Accepted, faq, rule, matchResult.MatchScore, matchResult.MarginToNext, matchResult.FailedStep, matchResult.ThresholdApplied);
+             }
+             else
+             {
+diff --git a/src/EmailAutomation.Api/Services/EmbeddingService.cs b/src/EmailAutomation.Api/Services/EmbeddingService.cs
+new file mode 100644
+index 0000000..177d402
+--- /dev/null
++++ b/src/EmailAutomation.Api/Services/EmbeddingService.cs
+@@ -0,0 +1,246 @@
++using System.Buffers.Binary;
++using System.Diagnostics;
++using System.Net.Http.Headers;
++using System.Text;
++using System.Text.Json;
++using EmailAutomation.Configuration;
++using EmailAutomation.Data;
++using EmailAutomation.Domain;
++using Microsoft.EntityFrameworkCore;
++using Microsoft.Extensions.Options;
++
++namespace EmailAutomation.Services;
++
++public sealed record EmbeddingProviderResult(float[][]? Vectors, int InputTokens, string? ErrorCode);
++
++public interface IEmbeddingProvider
++{
++    bool IsConfigured { get; }
++    Task<EmbeddingProviderResult> EmbedAsync(IReadOnlyList<string> inputs, CancellationToken ct);
++}
++
++/// <summary>Used when no AI key is configured (including the local "Rules" provider). Matching falls back to keyword scoring.</summary>
++public sealed class NullEmbeddingProvider : IEmbeddingProvider
++{
++    public bool IsConfigured => false;
++
++    public Task<EmbeddingProviderResult> EmbedAsync(IReadOnlyList<string> inputs, CancellationToken ct) =>
++        Task.FromResult(new EmbeddingProviderResult(null, 0, "NOT_CONFIGURED"));
++}
++
++public sealed class OpenAiEmbeddingProvider(HttpClient http, IOptions<AiOptions> options) : IEmbeddingProvider
++{
++    private AiOptions Options => options.Value;
++
++    public bool IsConfigured => !string.IsNullOrWhiteSpace(Options.ApiKey) && !string.IsNullOrWhiteSpace(Options.EmbeddingModel);
++
++    public async Task<EmbeddingProviderResult> EmbedAsync(IReadOnlyList<string> inputs, CancellationToken ct)
++    {
++        var isAzure = Options.Provider.Equals("AzureOpenAI", StringComparison.OrdinalIgnoreCase);
++        var url = isAzure
++            ? $"{Options.Endpoint.TrimEnd('/')}/openai/deployments/{Options.EmbeddingDeployment}/embeddings?api-version=2024-06-01"
++            : $"{Options.Endpoint.TrimEnd('/')}/embeddings";
++
++        using var request = new HttpRequestMessage(HttpMethod.Post, url);
++        if (isAzure) request.Headers.Add("api-key", Options.ApiKey);
++        else request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Options.ApiKey);
++
++        object payload = isAzure
++            ? new { input = inputs }
++            : new { model = Options.EmbeddingModel, input = inputs };
++        request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
++
++        using var response = await http.SendAsync(request, ct);
++        var body = await response.Content.ReadAsStringAsync(ct);
++        if (!response.IsSuccessStatusCode)
++            return new EmbeddingProviderResult(null, 0, $"HTTP_{(int)response.StatusCode}");
++
++        try
++        {
++            using var doc = JsonDocument.Parse(body);
++            var vectors = new float[inputs.Count][];
++            foreach (var item in doc.RootElement.GetProperty("data").EnumerateArray())
++            {
++                var index = item.GetProperty("index").GetInt32();
++                if (index < 0 || index >= vectors.Length) return new EmbeddingProviderResult(null, 0, "BAD_RESPONSE");
++                var embedding = item.GetProperty("embedding");
++                var vector = new float[embedding.GetArrayLength()];
++                var i = 0;
++                foreach (var value in embedding.EnumerateArray()) vector[i++] = value.GetSingle();
++                vectors[index] = vector;
++            }
++            if (vectors.Any(v => v is null)) return new EmbeddingProviderResult(null, 0, "BAD_RESPONSE");
++
++            var tokens = doc.RootElement.TryGetProperty("usage", out var usage) && usage.TryGetProperty("prompt_tokens", out var pt)
++                ? pt.GetInt32() : 0;
++            return new EmbeddingProviderResult(vectors, tokens, null);
++        }
++        catch (Exception ex) when (ex is JsonException || ex is KeyNotFoundException || ex is InvalidOperationException || ex is FormatException)
++        {
++            return new EmbeddingProviderResult(null, 0, "BAD_RESPONSE");
++        }
++    }
++}
++
++public static class VectorMath
++{
++    public static byte[] ToBytes(float[] vector)
++    {
++        var bytes = new byte[vector.Length * 4];
++        for (var i = 0; i < vector.Length; i++)
++            BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(i * 4, 4), vector[i]);
++        return bytes;
++    }
++
++    public static float[] FromBytes(byte[] bytes)
++    {
++        var vector = new float[bytes.Length / 4];
++        for (var i = 0; i < vector.Length; i++)
++            vector[i] = BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(i * 4, 4));
++        return vector;
++    }
++
++    /// <summary>Cosine similarity. Returns 0 for empty, zero-length or different-sized vectors.</summary>
++    public static double Cosine(float[] a, float[] b)
++    {
++        if (a.Length == 0 || a.Length != b.Length) return 0;
++        double dot = 0, normA = 0, normB = 0;
++        for (var i = 0; i < a.Length; i++)
++        {
++            dot += (double)a[i] * b[i];
++            normA += (double)a[i] * a[i];
++            normB += (double)b[i] * b[i];
++        }
++        if (normA == 0 || normB == 0) return 0;
++        return dot / (Math.Sqrt(normA) * Math.Sqrt(normB));
++    }
++
++    /// <summary>Clamps a cosine value to 0..1 and rounds it to the 4 decimals stored in FaqMatches.</summary>
++    public static decimal ToScore(double cosine) => (decimal)Math.Round(Math.Clamp(cosine, 0d, 1d), 4);
++}
++
++/// <summary>
++/// Creates embeddings. FAQ embeddings are written when a version is approved (approved versions are immutable);
++/// the incoming email is embedded once per match. All calls are logged in AiProcessingLogs.
++/// A failure never throws to the caller: it returns null and the matcher falls back to keyword scoring.
++/// </summary>
++public class EmbeddingService(AppDbContext db, IEmbeddingProvider provider, IOptions<AiOptions> options, ILogger<EmbeddingService> logger)
++{
++    public const string PromptVersion = "embedding-v1";
++    private const int MaxFaqTextLength = 1000;
++
++    private AiOptions Options => options.Value;
++
++    public bool IsConfigured => provider.IsConfigured;
++    public string Model => Options.EmbeddingModel;
++
++    public async Task<float[]?> EmbedEmailAsync(Email email, CancellationToken ct)
++    {
++        var body = HtmlText.StripQuotedHistory(HtmlText.ToPlainText(email.BodyText));
++        var (redacted, applied) = PiiRedaction.Redact($"{email.Subject}\n{body}");
++        if (redacted.Length > Options.MaxInputCharacters) redacted = redacted[..Options.MaxInputCharacters];
++        if (string.IsNullOrWhiteSpace(redacted)) return null;
++
++        var vectors = await EmbedAsync(new[] { redacted }, email.Id, applied, ct);
++        return vectors?[0];
++    }
++
++    /// <summary>Embeds the canonical question and examples of one FAQ version, replacing any rows stored for the current model.</summary>
++    public async Task<int> IndexQuestionAsync(FaqQuestion faq, CancellationToken ct)
++    {
++        if (!IsConfigured) return 0;
++
++        var examples = await db.FaqExamples.Where(e => e.QuestionId == faq.Id).Select(e => e.ExampleText).ToListAsync(ct);
++        var texts = new[] { faq.CanonicalQuestion }.Concat(examples)
++            .Select(t => t.Trim())
++            .Where(t => t.Length > 0)
++            .Select(t => t.Length > MaxFaqTextLength ? t[..MaxFaqTextLength] : t)
++            .Distinct(StringComparer.OrdinalIgnoreCase)
++            .ToList();
++        if (texts.Count == 0) return 0;
++
++        var vectors = await EmbedAsync(texts, null, false, ct);
++        if (vectors is null) return 0;
++
++        var old = await db.FaqEmbeddings.Where(e => e.QuestionId == faq.Id && e.Model == Model).ToListAsync(ct);
++        db.FaqEmbeddings.RemoveRange(old);
++        for (var i = 0; i < texts.Count; i++)
++        {
++            db.FaqEmbeddings.Add(new FaqEmbedding
++            {
++                QuestionId = faq.Id, SourceText = texts[i], Model = Model,
++                Dimensions = vectors[i].Length, Vector = VectorMath.ToBytes(vectors[i])
++            });
++        }
++        await db.SaveChangesAsync(ct);
++        return texts.Count;
++    }
++
++    /// <summary>Embeds every approved, active FAQ version that has no embeddings for the current model. Returns how many versions were indexed.</summary>
++    public async Task<int> BackfillAsync(CancellationToken ct)
++    {
++        if (!IsConfigured) return 0;
++        var model = Model;
++        var indexed = db.FaqEmbeddings.Where(e => e.Model == model).Select(e => e.QuestionId);
++        var pending = await db.FaqQuestions
++            .Where(q => q.ApprovalStatus == ApprovalStatus.Approved && q.IsActive && !indexed.Contains(q.Id))
++            .ToListAsync(ct);
++
++        var done = 0;
++        foreach (var faq in pending)
++            if (await IndexQuestionAsync(faq, ct) > 0) done++;
++        return done;
++    }
++
++    private async Task<float[][]?> EmbedAsync(IReadOnlyList<string> texts, long? emailId, bool redacted, CancellationToken ct)
++    {
++        if (!provider.IsConfigured || texts.Count == 0) return null;
++
++        var started = Stopwatch.GetTimestamp();
++        EmbeddingProviderResult? result = null;
++        var outcome = AiOutcome.ProviderError;
++        string? error = null;
++
++        for (var attempt = 0; attempt < 3; attempt++)
++        {
++            var retryable = true;
++            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
++            timeout.CancelAfter(TimeSpan.FromSeconds(Options.TimeoutSeconds));
++            try
++            {
++                result = await provider.EmbedAsync(texts, timeout.Token);
++                if (result.ErrorCode is null) { outcome = AiOutcome.Success; error = null; break; }
++                error = result.ErrorCode;
++                outcome = AiOutcome.ProviderError;
++                if (result.ErrorCode is "HTTP_400" or "HTTP_401" or "HTTP_403" or "BAD_RESPONSE") retryable = false;
++            }
++            catch (Exception ex) when (!ct.IsCancellationRequested && (ex is HttpRequestException || ex is TaskCanceledException || ex is TimeoutException))
++            {
++                var timedOut = ex is TaskCanceledException || ex is TimeoutException;
++                error = timedOut ? "TIMEOUT" : "PROVIDER_ERROR";
++                outcome = timedOut ? AiOutcome.Timeout : AiOutcome.ProviderError;
++            }
++
++            if (!retryable || attempt == 2) break;
++            await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt + 1)), ct);
++        }
++
++        var tokens = result?.InputTokens ?? 0;
++        db.AiProcessingLogs.Add(new AiProcessingLog
++        {
++            EmailId = emailId, Operation = AiOperation.Embed, ModelName = Options.EmbeddingModel,
++            PromptVersion = PromptVersion, InputTokens = tokens, OutputTokens = 0,
++            EstimatedCost = tokens / 1_000_000m * Options.EmbeddingPricePerMillion,
++            LatencyMs = (int)Stopwatch.GetElapsedTime(started).TotalMilliseconds,
++            Outcome = outcome, ErrorCode = error?.Length > 80 ? error[..80] : error, RedactionApplied = redacted
++        });
++        await db.SaveChangesAsync(ct);
++
++        if (outcome != AiOutcome.Success || result?.Vectors is null)
++        {
++            logger.LogWarning("Embedding request failed ({Error}); keyword matching will be used instead", error);
++            return null;
++        }
++        return result.Vectors;
++    }
++}
+diff --git a/src/EmailAutomation.Api/Services/FaqAndDecision.cs b/src/EmailAutomation.Api/Services/FaqAndDecision.cs
+index 1274d19..c68d4cc 100644
+--- a/src/EmailAutomation.Api/Services/FaqAndDecision.cs
++++ b/src/EmailAutomation.Api/Services/FaqAndDecision.cs
+@@ -7,9 +7,10 @@ using Microsoft.EntityFrameworkCore;
+ 
+ namespace EmailAutomation.Services;
+ 
+-public sealed record FaqMatchResult(bool Accepted, FaqQuestion? Faq, AutomationRule? Rule, decimal Score, decimal Margin, string? FailedStep);
++public sealed record FaqMatchResult(bool Accepted, FaqQuestion? Faq, AutomationRule? Rule, decimal Score, decimal Margin, string? FailedStep,
++    decimal? Threshold = null);
+ 
+-public class FaqMatchingService(AppDbContext db)
++public class FaqMatchingService(AppDbContext db, EmbeddingService embeddings, Microsoft.Extensions.Options.IOptions<AutomationOptions> automation)
+ {
+     private static readonly HashSet<string> StopWords = new(StringComparer.OrdinalIgnoreCase)
+     {
+@@ -55,41 +56,76 @@ public class FaqMatchingService(AppDbContext db)
+         if (eligible.Count == 0)
+             return await SaveAsync(email, blockedFaq, null, 0, 0, blockedStep ?? "no-candidate", ct);
+ 
+-        var scored = new List<(FaqQuestion Faq, decimal Score)>();
+-        foreach (var faq in eligible)
+-        {
+-            var docTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+-            foreach (var example in faq.Examples) docTokens.UnionWith(Tokenize(example.ExampleText));
+-            docTokens.UnionWith(Tokenize(faq.CanonicalQuestion));
+-            var overlap = query.Count(t => docTokens.Contains(t));
+-            var score = query.Count == 0 ? 0 : (decimal)overlap / Math.Min(query.Count, docTokens.Count);
+-            scored.Add((faq, score));
+-        }
++        var lexical = eligible.ToDictionary(f => f.Id, f => LexicalScore(query, f));
++        var semantic = await SemanticScoresAsync(email, eligible, ct);
++        var useEmbeddings = semantic is not null;
++        var scores = semantic ?? lexical;
++        var method = useEmbeddings ? $"Embedding:{embeddings.Model}" : "Lexical";
+ 
+-        var ordered = scored.OrderByDescending(x => x.Score).ToList();
++        var ordered = eligible.Select(f => (Faq: f, Score: scores[f.Id])).OrderByDescending(x => x.Score).ToList();
+         var best = ordered[0];
+         var second = ordered.Count > 1 ? ordered[1].Score : 0;
+         var margin = best.Score - second;
++        var bestLexical = lexical[best.Faq.Id];
+ 
+         var rule = await db.AutomationRules.FirstOrDefaultAsync(r => r.CategoryId == cls.CategoryId && r.LanguageCode == cls.Language, ct);
+-        var minScore = rule?.MinMatchScore ?? 0.80m;
++        // Keyword and cosine scores are on different scales, so each method has its own threshold.
++        var minScore = useEmbeddings ? automation.Value.EmbeddingMinSimilarity : rule?.MinMatchScore ?? 0.80m;
++        var minMargin = useEmbeddings ? automation.Value.EmbeddingMinMargin : 0.05m;
+         if (best.Score < minScore)
+-            return await SaveAsync(email, best.Faq, rule, best.Score, margin, "match-below-threshold", ct);
+-        if (margin < 0.05m)
+-            return await SaveAsync(email, best.Faq, rule, best.Score, margin, "ambiguous-match", ct);
++            return await SaveAsync(email, best.Faq, rule, best.Score, margin, "match-below-threshold", ct, method, bestLexical, minScore);
++        if (margin < minMargin)
++            return await SaveAsync(email, best.Faq, rule, best.Score, margin, "ambiguous-match", ct, method, bestLexical, minScore);
++
++        return await SaveAsync(email, best.Faq, rule, best.Score, margin, null, ct, method, bestLexical, minScore);
++    }
++
++    private static decimal LexicalScore(List<string> query, FaqQuestion faq)
++    {
++        var docTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
++        foreach (var example in faq.Examples) docTokens.UnionWith(Tokenize(example.ExampleText));
++        docTokens.UnionWith(Tokenize(faq.CanonicalQuestion));
++        if (query.Count == 0 || docTokens.Count == 0) return 0;
++        var overlap = query.Count(t => docTokens.Contains(t));
++        return (decimal)overlap / Math.Min(query.Count, docTokens.Count);
++    }
++
++    /// <summary>
++    /// Best cosine similarity per FAQ (its canonical question and examples), or null when embeddings cannot be used:
++    /// not configured, any eligible FAQ has no stored embeddings for the current model, or the email could not be embedded.
++    /// Mixing embedding and keyword scores in one ranking would be meaningless, so the caller falls back to keyword scoring for all candidates.
++    /// </summary>
++    private async Task<Dictionary<long, decimal>?> SemanticScoresAsync(Email email, List<FaqQuestion> eligible, CancellationToken ct)
++    {
++        if (!embeddings.IsConfigured) return null;
++
++        var ids = eligible.Select(f => f.Id).ToList();
++        var model = embeddings.Model;
++        var stored = await db.FaqEmbeddings.AsNoTracking()
++            .Where(e => ids.Contains(e.QuestionId) && e.Model == model)
++            .ToListAsync(ct);
++        var byQuestion = stored.GroupBy(e => e.QuestionId).ToDictionary(g => g.Key, g => g.ToList());
++        if (eligible.Any(f => !byQuestion.ContainsKey(f.Id))) return null;
++
++        var queryVector = await embeddings.EmbedEmailAsync(email, ct);
++        if (queryVector is null) return null;
+ 
+-        return await SaveAsync(email, best.Faq, rule, best.Score, margin, null, ct);
++        return eligible.ToDictionary(
++            f => f.Id,
++            f => VectorMath.ToScore(byQuestion[f.Id].Max(e => VectorMath.Cosine(queryVector, VectorMath.FromBytes(e.Vector)))));
+     }
+ 
+-    private async Task<FaqMatchResult> SaveAsync(Email email, FaqQuestion? faq, AutomationRule? rule, decimal score, decimal margin, string? failed, CancellationToken ct)
++    private async Task<FaqMatchResult> SaveAsync(Email email, FaqQuestion? faq, AutomationRule? rule, decimal score, decimal margin, string? failed,
++        CancellationToken ct, string method = "Lexical", decimal? lexicalScore = null, decimal? threshold = null)
+     {
+         db.FaqMatches.Add(new FaqMatch
+         {
+             EmailId = email.Id, FaqId = faq?.FaqId ?? 0, FaqVersion = faq?.Version ?? 0,
+-            MatchScore = score, MarginToNext = margin, Accepted = failed is null, FailedStep = failed
++            MatchScore = score, MarginToNext = margin, Accepted = failed is null, FailedStep = failed,
++            ScoringMethod = method, LexicalScore = lexicalScore, ThresholdApplied = threshold
+         });
+         await db.SaveChangesAsync(ct);
+-        return new FaqMatchResult(failed is null, faq, rule, score, margin, failed);
++        return new FaqMatchResult(failed is null, faq, rule, score, margin, failed, threshold);
+     }
+ 
+     private static List<string> Tokenize(string text)
+@@ -120,7 +156,7 @@ public class DecisionEngine(AppDbContext db, SettingsService settings, Microsoft
+         var mode = await settings.ModeAsync();
+         var rule = match.Rule ?? await db.AutomationRules.FirstOrDefaultAsync(r => r.CategoryId == cls.CategoryId && r.LanguageCode == cls.Language, ct);
+         var minConfidence = rule?.MinClassificationConfidence ?? 0.90m;
+-        var minMatch = rule?.MinMatchScore ?? 0.80m;
++        var minMatch = match.Threshold ?? rule?.MinMatchScore ?? 0.80m;
+ 
+         var today = DateTime.UtcNow.Date;
+         var senderAutoRepliesToday = await db.OutgoingReplies
+diff --git a/tests/EmailAutomation.Tests/CoreTests.cs b/tests/EmailAutomation.Tests/CoreTests.cs
+index 57abb78..85d456f 100644
+--- a/tests/EmailAutomation.Tests/CoreTests.cs
++++ b/tests/EmailAutomation.Tests/CoreTests.cs
+@@ -212,3 +212,56 @@ public class ReplyTemplateTests
+         Assert.StartsWith("<html>", html);
+     }
+ }
++
++public class VectorMathTests
++{
++    [Fact]
++    public void BytesRoundTripPreservesValues()
++    {
++        var vector = new[] { 0.25f, -1.5f, 0f, 3.1415927f };
++        var restored = VectorMath.FromBytes(VectorMath.ToBytes(vector));
++        Assert.Equal(vector, restored);
++    }
++
++    [Fact]
++    public void CosineOfIdenticalVectorsIsOne() =>
++        Assert.Equal(1d, VectorMath.Cosine(new[] { 1f, 2f, 3f }, new[] { 1f, 2f, 3f }), 6);
++
++    [Fact]
++    public void CosineOfOrthogonalVectorsIsZero() =>
++        Assert.Equal(0d, VectorMath.Cosine(new[] { 1f, 0f }, new[] { 0f, 1f }), 6);
++
++    [Fact]
++    public void CosineIgnoresMagnitude() =>
++        Assert.Equal(1d, VectorMath.Cosine(new[] { 1f, 1f }, new[] { 5f, 5f }), 6);
++
++    [Theory]
++    [InlineData(0)]
++    [InlineData(3)]
++    public void CosineIsZeroForEmptyZeroOrMismatchedVectors(int otherLength)
++    {
++        var other = Enumerable.Repeat(1f, otherLength).ToArray();
++        Assert.Equal(0d, VectorMath.Cosine(new[] { 1f, 2f }, other));
++        Assert.Equal(0d, VectorMath.Cosine(new[] { 0f, 0f }, new[] { 1f, 1f }));
++    }
++
++    [Theory]
++    [InlineData(-0.4, 0)]
++    [InlineData(0.123456, 0.1235)]
++    [InlineData(1.0000001, 1)]
++    public void ScoreIsClampedAndRounded(double cosine, double expected) =>
++        Assert.Equal((decimal)expected, VectorMath.ToScore(cosine));
++}
++
++public class NullEmbeddingProviderTests
++{
++    [Fact]
++    public async Task IsNotConfiguredAndReturnsNoVectors()
++    {
++        var provider = new NullEmbeddingProvider();
++        var result = await provider.EmbedAsync(new[] { "refund" }, CancellationToken.None);
++        Assert.False(provider.IsConfigured);
++        Assert.Null(result.Vectors);
++        Assert.Equal("NOT_CONFIGURED", result.ErrorCode);
++    }
++}
+-- 
+2.43.0
+
