@@ -246,7 +246,29 @@ public class FaqMatch
     public decimal MarginToNext { get; set; }
     public bool Accepted { get; set; }
     [MaxLength(80)] public string? FailedStep { get; set; }
+    /// <summary>"Lexical" or "Embedding:&lt;model&gt;". MatchScore is on the scale of this method.</summary>
+    [MaxLength(120)] public string ScoringMethod { get; set; } = "Lexical";
+    /// <summary>Keyword-overlap score of the chosen FAQ, kept alongside embedding scores to compare methods in shadow mode.</summary>
+    public decimal? LexicalScore { get; set; }
+    /// <summary>Minimum score the decision engine must apply to MatchScore (null = use the automation rule).</summary>
+    public decimal? ThresholdApplied { get; set; }
     public DateTime MatchedAt { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>
+/// Embedding of the canonical question or one example of an approved FAQ version.
+/// Approved versions are immutable, so these rows are written once, when the version is approved.
+/// </summary>
+public class FaqEmbedding
+{
+    public long Id { get; set; }
+    public long QuestionId { get; set; }
+    [MaxLength(1000)] public string SourceText { get; set; } = default!;
+    [MaxLength(100)] public string Model { get; set; } = default!;
+    public int Dimensions { get; set; }
+    /// <summary>Little-endian float32 values.</summary>
+    public byte[] Vector { get; set; } = default!;
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 }
 
 public class ReplyDecision

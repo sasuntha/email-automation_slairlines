@@ -121,7 +121,7 @@ public class EmailProcessor(
             {
                 var faq = await db.FaqQuestions.FirstOrDefaultAsync(q => q.FaqId == matchResult.FaqId && q.Version == matchResult.FaqVersion, ct);
                 var rule = await db.AutomationRules.FirstOrDefaultAsync(r => r.CategoryId == classification.CategoryId && r.LanguageCode == classification.Language, ct);
-                faqResult = new FaqMatchResult(matchResult.Accepted, faq, rule, matchResult.MatchScore, matchResult.MarginToNext, matchResult.FailedStep);
+                faqResult = new FaqMatchResult(matchResult.Accepted, faq, rule, matchResult.MatchScore, matchResult.MarginToNext, matchResult.FailedStep, matchResult.ThresholdApplied);
             }
             else
             {

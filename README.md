@@ -139,6 +139,19 @@ Watch it become a case, get classified, matched and escalated in the portal. Wit
 | `Storage__Root` | Encrypted object-storage root for original HTML bodies |
 | `Dev__AllowInbound` | Allow `/api/dev/inbound` even when Graph is configured |
 
+## FAQ matching: keyword and embedding scoring
+
+Stage 2 scores the email against the approved FAQs of the classified category and language. Two methods exist; the one used is stored in `FaqMatches.ScoringMethod`.
+
+- **Embedding** (when `Ai__ApiKey` is set and the provider is not `Rules`): the canonical question and every example of an approved FAQ version are embedded **once, when the version is approved** (approved versions are immutable). The incoming email is embedded after PII redaction, and each FAQ scores the best cosine similarity across its questions. Vectors are stored in `FaqEmbeddings` and compared in C#, which works on SQL Server 2019+ and SQLite.
+- **Keyword overlap** (fallback): the original scorer. It is used when no AI key is configured, when the embedding call fails, or when any eligible FAQ has no stored embeddings for the current model. Scores of the two methods are never mixed in one ranking.
+
+Each method has its own threshold, because cosine and keyword scores are on different scales: embedding matches use `Automation__EmbeddingMinSimilarity` / `Automation__EmbeddingMinMargin`; keyword matches keep using `AutomationRules.MinMatchScore`. **The embedding defaults are not calibrated.** Run Shadow mode, compare `MatchScore` with `LexicalScore` on labelled emails, then set them per your measured precision.
+
+Existing approved FAQs need embeddings once: `POST /api/faqs/embeddings/backfill` (administrator). New approvals index themselves. If you change `Ai__EmbeddingModel`, run the backfill again; rows for the old model are ignored.
+
+Local SQLite databases are created with `EnsureCreated`, so delete `db/email-automation.db` to pick up the new table and columns. SQL Server is upgraded by the `AddFaqEmbeddings` migration (or `database/sql/09_faq_embeddings.sql` for DBA-managed schemas).
+
 ## Operating modes
 
 1. **Shadow** — classify, match and record recommendations; never send. Use this to measure accuracy on live mail.

@@ -33,6 +33,10 @@ public class AiOptions
     public int CircuitFailureThreshold { get; set; } = 5;
     public int CircuitOpenSeconds { get; set; } = 60;
     public string PromptVersion { get; set; } = "slk-classifier-v1";
+    /// <summary>OpenAI model name, or Azure deployment name for embeddings. Empty disables embedding matching.</summary>
+    public string EmbeddingModel { get; set; } = "text-embedding-3-small";
+    public string EmbeddingDeployment { get; set; } = "text-embedding-3-small";
+    public decimal EmbeddingPricePerMillion { get; set; } = 0.02m;
 }
 
 public class StorageOptions
@@ -63,6 +67,13 @@ public class AutomationOptions
     public int LeaseMinutes { get; set; } = 10;
     public string DefaultMode { get; set; } = "Shadow";
     public string PolicyVersion { get; set; } = "v1";
+    /// <summary>
+    /// Minimum cosine similarity for an embedding match. NOT CALIBRATED: cosine scores are not on the same scale as the
+    /// keyword score in AutomationRules.MinMatchScore. Measure on labelled emails in Shadow mode before relying on it.
+    /// </summary>
+    public decimal EmbeddingMinSimilarity { get; set; } = 0.80m;
+    /// <summary>Minimum gap between the best and second-best FAQ for an embedding match.</summary>
+    public decimal EmbeddingMinMargin { get; set; } = 0.05m;
     public Dictionary<string, int> SlaMinutes { get; set; } = new()
     {
         ["Urgent"] = 30, ["High"] = 240, ["Normal"] = 480, ["Low"] = 1440

@@ -35,7 +35,7 @@ public enum ParticipantRole { Sender, Cc, TravelAgent, AuthorisedRepresentative 
 
 public enum AuthorisationStatus { Authorised, CopiedNotAuthorised, Revoked }
 
-public enum AiOperation { Classify, Draft }
+public enum AiOperation { Classify, Draft, Embed }
 
 public enum AiOutcome { Success, InvalidOutput, Refused, Throttled, Timeout, ProviderError, CircuitOpen }
 
