@@ -78,7 +78,10 @@ namespace EmailAutomation.Data.Migrations
 
                     b.HasKey("Id");
 
-                    b.ToTable("AiProcessingLogs");
+                    b.ToTable("AiProcessingLogs", t =>
+                        {
+                            t.HasCheckConstraint("CK_AiProcessingLogs_Operation", "[Operation] IN ('Classify','Draft','Embed')");
+                        });
                 });
 
             modelBuilder.Entity("EmailAutomation.Domain.AnswerTemplate", b =>

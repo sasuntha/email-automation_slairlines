@@ -82,6 +82,54 @@ public sealed class OpenAiEmbeddingProvider(HttpClient http, IOptions<AiOptions>
     }
 }
 
+public sealed class GeminiEmbeddingProvider(HttpClient http, IOptions<AiOptions> options) : IEmbeddingProvider
+{
+    private AiOptions Options => options.Value;
+
+    public bool IsConfigured => !string.IsNullOrWhiteSpace(Options.ApiKey) && !string.IsNullOrWhiteSpace(Options.EmbeddingModel);
+
+    public async Task<EmbeddingProviderResult> EmbedAsync(IReadOnlyList<string> inputs, CancellationToken ct)
+    {
+        var model = Options.EmbeddingModel.StartsWith("models/", StringComparison.OrdinalIgnoreCase)
+            ? Options.EmbeddingModel
+            : $"models/{Options.EmbeddingModel}";
+        var url = $"{Options.Endpoint.TrimEnd('/')}/{model}:batchEmbedContents";
+        using var request = new HttpRequestMessage(HttpMethod.Post, url);
+        request.Headers.Add("x-goog-api-key", Options.ApiKey);
+        var payload = new
+        {
+            requests = inputs.Select(input => new
+            {
+                model,
+                content = new { parts = new[] { new { text = input } } },
+                taskType = "SEMANTIC_SIMILARITY"
+            })
+        };
+        request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+
+        using var response = await http.SendAsync(request, ct);
+        var body = await response.Content.ReadAsStringAsync(ct);
+        if (!response.IsSuccessStatusCode)
+            return new EmbeddingProviderResult(null, 0, $"HTTP_{(int)response.StatusCode}");
+
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var embeddings = doc.RootElement.GetProperty("embeddings").EnumerateArray().ToArray();
+            if (embeddings.Length != inputs.Count)
+                return new EmbeddingProviderResult(null, 0, "BAD_RESPONSE");
+
+            var vectors = embeddings.Select(embedding =>
+                embedding.GetProperty("values").EnumerateArray().Select(value => value.GetSingle()).ToArray()).ToArray();
+            return new EmbeddingProviderResult(vectors, 0, null);
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            return new EmbeddingProviderResult(null, 0, "BAD_RESPONSE");
+        }
+    }
+}
+
 public static class VectorMath
 {
     public static byte[] ToBytes(float[] vector)

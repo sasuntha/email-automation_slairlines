@@ -42,7 +42,9 @@ builder.Services.AddScoped<IClassificationProvider>(sp =>
     var http = sp.GetRequiredService<IHttpClientFactory>().CreateClient("ai");
     return options.Provider.Equals("Rules", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(options.ApiKey)
         ? new RulesClassificationProvider()
-        : new OpenAiClassificationProvider(http, sp.GetRequiredService<IOptions<AiOptions>>());
+        : options.Provider.Equals("Gemini", StringComparison.OrdinalIgnoreCase)
+            ? new GeminiClassificationProvider(http, sp.GetRequiredService<IOptions<AiOptions>>())
+            : new OpenAiClassificationProvider(http, sp.GetRequiredService<IOptions<AiOptions>>());
 });
 builder.Services.AddHttpClient("ai", client => client.Timeout = TimeSpan.FromSeconds(120));
 builder.Services.AddScoped<IEmbeddingProvider>(sp =>
@@ -51,7 +53,10 @@ builder.Services.AddScoped<IEmbeddingProvider>(sp =>
     if (options.Provider.Equals("Rules", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(options.ApiKey)
         || string.IsNullOrWhiteSpace(options.EmbeddingModel))
         return new NullEmbeddingProvider();
-    return new OpenAiEmbeddingProvider(sp.GetRequiredService<IHttpClientFactory>().CreateClient("ai"), sp.GetRequiredService<IOptions<AiOptions>>());
+    var http = sp.GetRequiredService<IHttpClientFactory>().CreateClient("ai");
+    return options.Provider.Equals("Gemini", StringComparison.OrdinalIgnoreCase)
+        ? new GeminiEmbeddingProvider(http, sp.GetRequiredService<IOptions<AiOptions>>())
+        : new OpenAiEmbeddingProvider(http, sp.GetRequiredService<IOptions<AiOptions>>());
 });
 builder.Services.AddScoped<EmbeddingService>();
 

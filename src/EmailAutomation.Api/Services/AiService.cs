@@ -61,6 +61,60 @@ public class OpenAiClassificationProvider(HttpClient http, Microsoft.Extensions.
     }
 }
 
+public sealed class GeminiClassificationProvider(HttpClient http, Microsoft.Extensions.Options.IOptions<AiOptions> options) : IClassificationProvider
+{
+    private AiOptions Options => options.Value;
+
+    public async Task<ProviderResult> ClassifyAsync(string systemPrompt, string userContent, CancellationToken ct)
+    {
+        var model = Uri.EscapeDataString(Options.Model);
+        var url = $"{Options.Endpoint.TrimEnd('/')}/models/{model}:generateContent";
+        using var request = new HttpRequestMessage(HttpMethod.Post, url);
+        request.Headers.Add("x-goog-api-key", Options.ApiKey);
+        var payload = new
+        {
+            system_instruction = new { parts = new[] { new { text = systemPrompt } } },
+            contents = new[] { new { role = "user", parts = new[] { new { text = userContent } } } },
+            generationConfig = new
+            {
+                temperature = 0,
+                maxOutputTokens = Options.MaxOutputTokens,
+                responseMimeType = "application/json"
+            }
+        };
+        request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+
+        using var response = await http.SendAsync(request, ct);
+        var body = await response.Content.ReadAsStringAsync(ct);
+        if (!response.IsSuccessStatusCode)
+            return new ProviderResult(null, 0, 0, $"HTTP_{(int)response.StatusCode}");
+
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var candidate = doc.RootElement.GetProperty("candidates")[0];
+            var content = string.Concat(candidate.GetProperty("content").GetProperty("parts")
+                .EnumerateArray().Select(part => part.GetProperty("text").GetString()));
+            var usage = doc.RootElement.TryGetProperty("usageMetadata", out var usageMetadata)
+                ? usageMetadata
+                : default;
+            var inputTokens = usage.ValueKind == JsonValueKind.Object
+                && usage.TryGetProperty("promptTokenCount", out var promptTokens)
+                ? promptTokens.GetInt32() : 0;
+            var outputTokens = usage.ValueKind == JsonValueKind.Object
+                && usage.TryGetProperty("candidatesTokenCount", out var candidateTokens)
+                ? candidateTokens.GetInt32() : 0;
+            return string.IsNullOrWhiteSpace(content)
+                ? new ProviderResult(null, inputTokens, outputTokens, "BAD_RESPONSE")
+                : new ProviderResult(content, inputTokens, outputTokens, null);
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or IndexOutOfRangeException or FormatException)
+        {
+            return new ProviderResult(null, 0, 0, "BAD_RESPONSE");
+        }
+    }
+}
+
 /// <summary>Deterministic provider for local development and pipeline testing when no AI key is configured.</summary>
 public class RulesClassificationProvider : IClassificationProvider
 {

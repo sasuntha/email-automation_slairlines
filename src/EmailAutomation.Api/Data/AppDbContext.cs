@@ -163,6 +163,8 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
 
         if (isSqlServer)
         {
+            mb.Entity<AiProcessingLog>().ToTable(t => t.HasCheckConstraint(
+                "CK_AiProcessingLogs_Operation", "[Operation] IN ('Classify','Draft','Embed')"));
             mb.Entity<ReplyDecision>().HasCheckConstraint("CK_ReplyDecisions_ChecksJson", "ISJSON([ChecksJson]) = 1");
             mb.Entity<OutboxMessage>().HasCheckConstraint("CK_OutboxMessages_Payload", "ISJSON([Payload]) = 1");
             mb.Entity<FaqQuestion>().HasCheckConstraint("CK_FaqQuestions_Applicability", "[ApplicabilityConditions] IS NULL OR ISJSON([ApplicabilityConditions]) = 1");

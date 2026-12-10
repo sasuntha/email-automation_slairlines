@@ -65,9 +65,13 @@ IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_EmailClassi
 GO
 
 /* AI processing logs */
+IF EXISTS (SELECT 1 FROM sys.check_constraints
+    WHERE name = N'CK_AiProcessingLogs_Operation' AND definition NOT LIKE N'%Embed%')
+    ALTER TABLE dbo.AiProcessingLogs DROP CONSTRAINT [CK_AiProcessingLogs_Operation];
+GO
 IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_AiProcessingLogs_Operation')
     ALTER TABLE dbo.AiProcessingLogs ADD CONSTRAINT [CK_AiProcessingLogs_Operation]
-        CHECK ([Operation] IN ('Classify','Draft'));
+        CHECK ([Operation] IN ('Classify','Draft','Embed'));
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_AiProcessingLogs_Outcome')
     ALTER TABLE dbo.AiProcessingLogs ADD CONSTRAINT [CK_AiProcessingLogs_Outcome]

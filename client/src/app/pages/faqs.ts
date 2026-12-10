@@ -181,7 +181,11 @@ export class Faqs implements OnInit {
 
   approve(faq: any): void {
     this.api.post<any>(`/faqs/${faq.Id}/approve`).subscribe({
-      next: () => { this.toast.success(`FAQ ${faq.FaqId} v${faq.Version} approved`); this.load(); },
+      next: (r) => {
+        if (r.embeddingsIndexed > 0) this.toast.success(`FAQ ${faq.FaqId} v${faq.Version} approved`);
+        else this.toast.error(`FAQ ${faq.FaqId} v${faq.Version} approved, but embeddings were not created. Check the API logs.`);
+        this.load();
+      },
       error: (e) => this.toast.error(e.error?.error?.message ?? 'Could not approve the FAQ.'),
     });
   }

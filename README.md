@@ -132,8 +132,9 @@ Watch it become a case, get classified, matched and escalated in the portal. Wit
 | `Graph__Mailbox` | Monitored mailbox UPN |
 | `Graph__NotificationUrl` | Public HTTPS webhook URL |
 | `Graph__ClientState` | Shared notification secret |
-| `Ai__Provider` | `AzureOpenAI`, `OpenAI` or `Rules` |
+| `Ai__Provider` | `AzureOpenAI`, `OpenAI`, `Gemini` or `Rules` |
 | `Ai__ApiKey`, `Ai__Endpoint`, `Ai__Deployment`, `Ai__Model` | Provider settings |
+| `Ai__EmbeddingModel` | Embedding model for OpenAI or Gemini; set an Azure deployment name when using Azure OpenAI |
 | `Auth__Mode` | `Dev` or `EntraId` |
 | `Auth__TenantId`, `Auth__Audience` | Entra ID validation |
 | `Storage__Root` | Encrypted object-storage root for original HTML bodies |
@@ -145,6 +146,8 @@ Stage 2 scores the email against the approved FAQs of the classified category an
 
 - **Embedding** (when `Ai__ApiKey` is set and the provider is not `Rules`): the canonical question and every example of an approved FAQ version are embedded **once, when the version is approved** (approved versions are immutable). The incoming email is embedded after PII redaction, and each FAQ scores the best cosine similarity across its questions. Vectors are stored in `FaqEmbeddings` and compared in C#, which works on SQL Server 2019+ and SQLite.
 - **Keyword overlap** (fallback): the original scorer. It is used when no AI key is configured, when the embedding call fails, or when any eligible FAQ has no stored embeddings for the current model. Scores of the two methods are never mixed in one ranking.
+
+For Gemini, set `Ai__Provider=Gemini`, `Ai__Endpoint=https://generativelanguage.googleapis.com/v1beta`, `Ai__Model` to an available Gemini generation model, and `Ai__EmbeddingModel=gemini-embedding-001`. Gemini uses its native `generateContent` and `batchEmbedContents` APIs; OpenAI and Azure OpenAI retain their existing request formats.
 
 Each method has its own threshold, because cosine and keyword scores are on different scales: embedding matches use `Automation__EmbeddingMinSimilarity` / `Automation__EmbeddingMinMargin`; keyword matches keep using `AutomationRules.MinMatchScore`. **The embedding defaults are not calibrated.** Run Shadow mode, compare `MatchScore` with `LexicalScore` on labelled emails, then set them per your measured precision.
 

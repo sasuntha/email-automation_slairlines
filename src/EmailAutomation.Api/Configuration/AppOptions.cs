@@ -33,7 +33,7 @@ public class AiOptions
     public int CircuitFailureThreshold { get; set; } = 5;
     public int CircuitOpenSeconds { get; set; } = 60;
     public string PromptVersion { get; set; } = "slk-classifier-v1";
-    /// <summary>OpenAI model name, or Azure deployment name for embeddings. Empty disables embedding matching.</summary>
+    /// <summary>Provider-specific embedding model name. Empty disables embedding matching.</summary>
     public string EmbeddingModel { get; set; } = "text-embedding-3-small";
     public string EmbeddingDeployment { get; set; } = "text-embedding-3-small";
     public decimal EmbeddingPricePerMillion { get; set; } = 0.02m;
