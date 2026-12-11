@@ -47,9 +47,9 @@ ASP.NET Core webhook ──► transactional outbox ──► database-backed du
 - **Safe send**: `Pending → DraftCreated → Sending → Sent` with `SendUnknown` reconciliation (check draft, then search Sent Items) and one automatic reply per inbound email.
 - **Escalation**: routing rules by category/language/priority, SLA due times, claim/assign/reassign history, internal notes, SLA breach detection and priority raise.
 - **AI service layer**: concurrency cap, requests-per-minute limiter, per-call timeout, retry with backoff, circuit breaker, JSON validation, token/latency/cost logging.
-- **Staff portal**: dashboard, human queue, cases, case detail with reply/notes/timeline, all emails, FAQ editor/approver, automation controls with kill switch, and operations (health, subscriptions, dead letters, sync failures, AI usage, settings).
+- **Staff portal**: dashboard, human review queue, cases and case detail with reply/notes/timeline/recipient authorisation, all emails, FAQ editor/approver, automation controls with global and per-category rules, reply-template settings, and operations (health, subscriptions, dead letters, sync failures, AI usage, settings).
 - **Audit trail**: case history for lifecycle events, audit log for security and configuration changes.
-- **Tests**: 18 unit tests covering the classification contract, safety filter, reference parsing, PII redaction, status transitions and reply subjects.
+- **Tests**: 35 unit tests covering the classification contract, safety filter, reference parsing, PII redaction, status transitions, reply subjects and Gemini providers.
 
 ## Quick start
 
@@ -58,7 +58,7 @@ ASP.NET Core webhook ──► transactional outbox ──► database-backed du
 - .NET 8 SDK
 - Node.js 20+ and npm
 - SQL Server 2019+ (or use SQLite for a local demo)
-- An Microsoft 365 app registration with `Mail.Read`, `Mail.Send`, `Mail.ReadWrite` (application permissions) restricted to the monitored mailbox
+- A Microsoft 365 app registration with `Mail.Read`, `Mail.Send`, `Mail.ReadWrite` (application permissions) restricted to the monitored mailbox
 - An approved AI provider key (Azure OpenAI or OpenAI-compatible)
 
 ### 1. Configure secrets
@@ -68,6 +68,8 @@ cp .env.example .env
 # edit .env: Graph__TenantId, Graph__ClientId, Graph__ClientSecret, Graph__Mailbox,
 #            Graph__NotificationUrl, Graph__ClientState, Ai__ApiKey, Ai__Endpoint
 ```
+
+In PowerShell, use `Copy-Item .env.example .env` instead of `cp`.
 
 `.env` is git-ignored. It is loaded from the repository root at startup; real environment variables take precedence over `.env`.
 
@@ -187,7 +189,7 @@ All write endpoints require authentication and a role policy. Case replies use a
 
 ## Database
 
-The initial migration is in `src/EmailAutomation.Api/Data/Migrations`. It creates 32 tables covering cases, participants, history, emails, attachments, categories, knowledge documents, immutable FAQ versions and examples, templates, classifications, AI logs, FAQ matches, decisions, outgoing replies, escalations, assignments, notes, processing attempts, outbox, suppression, feedback, Outlook folders, automation rules, settings, reference counters, webhook subscriptions, audit, inbox dedupe, routing rules and sync actions.
+The migrations are in `src/EmailAutomation.Api/Data/Migrations`. The initial migration creates 32 base tables; `20261208090000_AddFaqEmbeddings` adds `FaqEmbeddings` and embedding-match metadata, bringing the model to 33 tables. Together they cover cases, participants, history, emails, attachments, categories, knowledge documents, immutable FAQ versions/examples/embeddings, templates, classifications, AI logs, FAQ matches, decisions, outgoing replies, escalations, assignments, notes, processing attempts, outbox, suppression, feedback, Outlook folders, automation rules, settings, reference counters, webhook subscriptions, audit, inbox dedupe, routing rules and sync actions.
 
 Key constraints:
 

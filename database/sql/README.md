@@ -7,7 +7,7 @@ Complete, idempotent DDL for the AI Email Automation platform, generated 1:1 fro
 | File | Contents |
 |---|---|
 | `00_run_all.sql` | SQLCMD driver (`:r`) — enable SQLCMD mode, then run |
-| `01_tables.sql` | 32 tables, primary keys, foreign keys, 45 indexes, table documentation. Generated from `src/EmailAutomation.Api/Data/Migrations/20261201142533_InitialCreate.cs` by `scripts/gen_sql_schema.py` |
+| `01_tables.sql` | 32 base tables, primary keys, foreign keys, 45 indexes, table documentation. Generated from `src/EmailAutomation.Api/Data/Migrations/20261201142533_InitialCreate.cs` by `scripts/gen_sql_schema.py` |
 | `02_constraints.sql` | Enum CHECK constraints, the four business-rule filtered unique indexes, operational indexes, retention columns, UTC defaults, column documentation |
 | `03_reference_number.sql` | `usp_GenerateReferenceNumber` — atomic `SLK-YYYY-NNNNNN` allocation (UPDLOCK/HOLDLOCK) |
 | `04_programmability.sql` | 8 reporting views + `usp_RequeueExpiredLeases`, `usp_MarkSlaBreaches`, `usp_CloseStaleCases`, `usp_RetentionCleanup` |
@@ -15,6 +15,7 @@ Complete, idempotent DDL for the AI Email Automation platform, generated 1:1 fro
 | `06_permissions.sql` | `EmailAutomationApp` (DML + EXECUTE, DELETE denied on authoritative tables) and `EmailAutomationReadOnly` (views + audit) |
 | `07_ef_history.sql` | Optional — marks the EF migration as applied when DBAs deploy this schema instead of EF |
 | `08_optional.sql` | Commented optional hardening: RCSI, full-text, temporal tables, TDE, masking |
+| `09_faq_embeddings.sql` | Embedding FAQ matching: `FaqEmbeddings`, match-scoring columns and EF migration history; skip when EF Core manages migrations |
 
 ## Deployment paths
 
@@ -67,7 +68,7 @@ Run `00_run_all.sql` (all files) as DBA, then run `07_ef_history.sql` so the app
 - **Agents/schedules**: the sweeps in `04` are the same operations the application workers run; running both is safe (guarded, idempotent).
 - **Least privilege**: service account writes through the app role; direct `DELETE` on `Cases`, `Emails`, `CaseHistory`, `OutgoingReplies`, `AuditLogs` is denied. `usp_RetentionCleanup` still works via ownership chaining.
 - **Backups/DR**: enable full + log backups (point-in-time) and geo-replication per §14.7; test restore before go-live.
-- **Regenerating `01_tables.sql`**: if the EF model changes, run `python3 scripts/gen_sql_schema.py` and `python3 scripts/validate_sql.py`, then re-review the diff. All scripts pass the validator today (32 tables, 311 columns).
+- **Regenerating `01_tables.sql`**: if the EF model changes, run `python3 scripts/gen_sql_schema.py` and `python3 scripts/validate_sql.py`, then re-review the diff. All scripts pass the validator today for the 32 base tables (311 columns); `09_faq_embeddings.sql` adds the later `FaqEmbeddings` table and FAQ match metadata.
 
 ## Verification performed
 
