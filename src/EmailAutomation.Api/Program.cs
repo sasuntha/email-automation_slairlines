@@ -77,6 +77,7 @@ builder.Services.AddScoped<ResponseOrchestrator>();
 builder.Services.AddScoped<EmailProcessor>();
 builder.Services.AddScoped<WebhookNotificationService>();
 builder.Services.AddScoped<ReconciliationService>();
+builder.Services.AddScoped<SentReplyReconciliationService>();
 builder.Services.AddScoped<SubscriptionService>();
 builder.Services.AddScoped<DevIngestionService>();
 builder.Services.AddHostedService<EmailProcessingWorker>();
@@ -85,6 +86,7 @@ builder.Services.AddHostedService<ReplySendingWorker>();
 builder.Services.AddHostedService<RecoverySweepWorker>();
 builder.Services.AddHostedService<EscalationSlaWorker>();
 builder.Services.AddHostedService<ReconciliationWorker>();
+builder.Services.AddHostedService<SentReplyReconciliationWorker>();
 builder.Services.AddHostedService<SubscriptionRenewalWorker>();
 
 var auth = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();

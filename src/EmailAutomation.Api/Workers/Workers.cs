@@ -216,6 +216,30 @@ public class ReconciliationWorker(IServiceScopeFactory scopeFactory, ILogger<Rec
     }
 }
 
+public class SentReplyReconciliationWorker(IServiceScopeFactory scopeFactory, ILogger<SentReplyReconciliationWorker> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                using var scope = scopeFactory.CreateScope();
+                var sync = scope.ServiceProvider.GetRequiredService<SentReplyReconciliationService>();
+                await sync.RunAsync(stoppingToken);
+                await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Sent Items reply reconciliation failed");
+                await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);
+            }
+        }
+    }
+}
+
 public class SubscriptionRenewalWorker(IServiceScopeFactory scopeFactory, ILogger<SubscriptionRenewalWorker> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)

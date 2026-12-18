@@ -4,7 +4,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace EmailAutomation.Services;
 
-public class EscalationService(AppDbContext db, SettingsService settings, HistoryService history, AuditService audit)
+public class EscalationService(AppDbContext db, SettingsService settings, HistoryService history, AuditService audit, OutlookSyncService sync)
 {
     public async Task<HumanEscalation> EscalateAsync(Email email, Case case_, string reasonCode, string reason,
         Priority priority, string actorType = "System", string? actorId = null, CancellationToken ct = default)
@@ -20,7 +20,7 @@ public class EscalationService(AppDbContext db, SettingsService settings, Histor
         };
         db.HumanEscalations.Add(escalation);
 
-        if (case_.Status is CaseStatus.New or CaseStatus.Answered or CaseStatus.Reopened)
+        if (case_.Status is CaseStatus.New or CaseStatus.Answered or CaseStatus.Reopened or CaseStatus.InProgress)
             await SetCaseStatusAsync(case_, CaseStatus.PendingHuman, actorType, actorId, reason, ct);
 
         if (email.ProcessingStatus is not (EmailProcessingStatus.Ignored or EmailProcessingStatus.Failed or EmailProcessingStatus.Held or EmailProcessingStatus.ManuallyHandled))
@@ -33,6 +33,7 @@ public class EscalationService(AppDbContext db, SettingsService settings, Histor
         await history.CaseAsync(case_.Id, email.Id, "Escalated", case_.Status.ToString(), CaseStatus.PendingHuman.ToString(),
             actorType, actorId, $"{reasonCode}: {reason}", email.CorrelationId,
             $"Team {team}; SLA due {due:u}; priority {priority}", entityType: "Escalation", entityId: escalation.Id);
+        await sync.EnqueueFolderMoveAsync(email.Id, "HumanInspect", ct);
         return escalation;
     }
 

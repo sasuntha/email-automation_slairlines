@@ -8,7 +8,7 @@ public static class StatusRules
     {
         [EmailProcessingStatus.Received] = new[] { EmailProcessingStatus.Queued },
         [EmailProcessingStatus.Queued] = new[] { EmailProcessingStatus.Processing },
-        [EmailProcessingStatus.Processing] = new[] { EmailProcessingStatus.Classified, EmailProcessingStatus.Ignored, EmailProcessingStatus.Failed },
+        [EmailProcessingStatus.Processing] = new[] { EmailProcessingStatus.Classified, EmailProcessingStatus.Ignored, EmailProcessingStatus.Failed, EmailProcessingStatus.ManuallyHandled },
         [EmailProcessingStatus.Classified] = new[] { EmailProcessingStatus.AutoReplyPending, EmailProcessingStatus.PendingHuman, EmailProcessingStatus.Held, EmailProcessingStatus.Failed },
         [EmailProcessingStatus.AutoReplyPending] = new[] { EmailProcessingStatus.AutoReplied, EmailProcessingStatus.PendingHuman, EmailProcessingStatus.Failed },
         [EmailProcessingStatus.Failed] = new[] { EmailProcessingStatus.Queued, EmailProcessingStatus.ManuallyHandled },
@@ -20,7 +20,7 @@ public static class StatusRules
         [CaseStatus.New] = new[] { CaseStatus.Answered, CaseStatus.PendingHuman },
         [CaseStatus.Answered] = new[] { CaseStatus.Reopened, CaseStatus.Closed },
         [CaseStatus.Resolved] = new[] { CaseStatus.Reopened, CaseStatus.Closed },
-        [CaseStatus.Reopened] = new[] { CaseStatus.PendingHuman },
+        [CaseStatus.Reopened] = new[] { CaseStatus.Answered, CaseStatus.PendingHuman },
         [CaseStatus.PendingHuman] = new[] { CaseStatus.InProgress, CaseStatus.OnHold },
         [CaseStatus.InProgress] = new[] { CaseStatus.AwaitingCustomer, CaseStatus.OnHold, CaseStatus.Resolved, CaseStatus.PendingHuman },
         [CaseStatus.OnHold] = new[] { CaseStatus.InProgress, CaseStatus.PendingHuman },

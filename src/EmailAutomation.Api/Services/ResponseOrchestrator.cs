@@ -236,7 +236,7 @@ public class ResponseOrchestrator(AppDbContext db, IGraphMailboxClient graph, Hi
                 if (email.ProcessingStatus == EmailProcessingStatus.AutoReplyPending)
                     email.ProcessingStatus = EmailProcessingStatus.AutoReplied;
                 await db.SaveChangesAsync(ct);
-                if (case_ is not null && case_.Status == CaseStatus.New)
+                if (case_ is not null && (case_.Status is CaseStatus.New or CaseStatus.Reopened))
                     await cases.SetStatusAsync(case_.Id, CaseStatus.Answered, "System", null, "Automated reply sent", ct);
                 await sync.EnqueueFolderMoveAsync(email.Id, "Automated", ct);
             }

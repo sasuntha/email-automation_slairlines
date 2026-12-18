@@ -1,151 +1,151 @@
 {
-  "hash": "b310e1b4",
-  "configHash": "2ebd460c",
+  "hash": "6644d189",
+  "configHash": "c853596b",
   "lockfileHash": "d61011b4",
-  "browserHash": "3c9220a6",
+  "browserHash": "6753ffd2",
   "optimized": {
     "@angular/cdk/bidi": {
       "src": "../../../../../../../node_modules/@angular/cdk/fesm2022/bidi.mjs",
       "file": "@angular_cdk_bidi.js",
-      "fileHash": "0e112484",
+      "fileHash": "11e6800e",
       "needsInterop": false
     },
     "@angular/cdk/scrolling": {
       "src": "../../../../../../../node_modules/@angular/cdk/fesm2022/scrolling.mjs",
       "file": "@angular_cdk_scrolling.js",
-      "fileHash": "b3434dd4",
+      "fileHash": "e2acd331",
       "needsInterop": false
     },
     "@angular/cdk/text-field": {
       "src": "../../../../../../../node_modules/@angular/cdk/fesm2022/text-field.mjs",
       "file": "@angular_cdk_text-field.js",
-      "fileHash": "747f531c",
+      "fileHash": "63fe2081",
       "needsInterop": false
     },
     "@angular/common": {
       "src": "../../../../../../../node_modules/@angular/common/fesm2022/common.mjs",
       "file": "@angular_common.js",
-      "fileHash": "a187e393",
+      "fileHash": "cc94258b",
       "needsInterop": false
     },
     "@angular/common/http": {
       "src": "../../../../../../../node_modules/@angular/common/fesm2022/http.mjs",
       "file": "@angular_common_http.js",
-      "fileHash": "e418c4a1",
+      "fileHash": "c9780b1d",
       "needsInterop": false
     },
     "@angular/core": {
       "src": "../../../../../../../node_modules/@angular/core/fesm2022/core.mjs",
       "file": "@angular_core.js",
-      "fileHash": "724e29cf",
+      "fileHash": "ee5ef9e1",
       "needsInterop": false
     },
     "@angular/forms": {
       "src": "../../../../../../../node_modules/@angular/forms/fesm2022/forms.mjs",
       "file": "@angular_forms.js",
-      "fileHash": "ea0f1e2c",
+      "fileHash": "6f0c4903",
       "needsInterop": false
     },
     "@angular/material/button": {
       "src": "../../../../../../../node_modules/@angular/material/fesm2022/button.mjs",
       "file": "@angular_material_button.js",
-      "fileHash": "6e63df7c",
+      "fileHash": "38e924a0",
       "needsInterop": false
     },
     "@angular/material/dialog": {
       "src": "../../../../../../../node_modules/@angular/material/fesm2022/dialog.mjs",
       "file": "@angular_material_dialog.js",
-      "fileHash": "42fefc79",
+      "fileHash": "a6450247",
       "needsInterop": false
     },
     "@angular/material/form-field": {
       "src": "../../../../../../../node_modules/@angular/material/fesm2022/form-field.mjs",
       "file": "@angular_material_form-field.js",
-      "fileHash": "15ea6ed9",
+      "fileHash": "696c4eb7",
       "needsInterop": false
     },
     "@angular/material/icon": {
       "src": "../../../../../../../node_modules/@angular/material/fesm2022/icon.mjs",
       "file": "@angular_material_icon.js",
-      "fileHash": "c0167940",
+      "fileHash": "462defda",
       "needsInterop": false
     },
     "@angular/material/input": {
       "src": "../../../../../../../node_modules/@angular/material/fesm2022/input.mjs",
       "file": "@angular_material_input.js",
-      "fileHash": "c7b8ff43",
+      "fileHash": "00439438",
       "needsInterop": false
     },
     "@angular/material/paginator": {
       "src": "../../../../../../../node_modules/@angular/material/fesm2022/paginator.mjs",
       "file": "@angular_material_paginator.js",
-      "fileHash": "e8b3766a",
+      "fileHash": "44f03d36",
       "needsInterop": false
     },
     "@angular/material/progress-spinner": {
       "src": "../../../../../../../node_modules/@angular/material/fesm2022/progress-spinner.mjs",
       "file": "@angular_material_progress-spinner.js",
-      "fileHash": "e11484ca",
+      "fileHash": "92250152",
       "needsInterop": false
     },
     "@angular/material/select": {
       "src": "../../../../../../../node_modules/@angular/material/fesm2022/select.mjs",
       "file": "@angular_material_select.js",
-      "fileHash": "450c29fd",
+      "fileHash": "22fff17a",
       "needsInterop": false
     },
     "@angular/material/slide-toggle": {
       "src": "../../../../../../../node_modules/@angular/material/fesm2022/slide-toggle.mjs",
       "file": "@angular_material_slide-toggle.js",
-      "fileHash": "170fdb00",
+      "fileHash": "4c332c4f",
       "needsInterop": false
     },
     "@angular/material/snack-bar": {
       "src": "../../../../../../../node_modules/@angular/material/fesm2022/snack-bar.mjs",
       "file": "@angular_material_snack-bar.js",
-      "fileHash": "db7b59ad",
+      "fileHash": "7dcec86d",
       "needsInterop": false
     },
     "@angular/material/table": {
       "src": "../../../../../../../node_modules/@angular/material/fesm2022/table.mjs",
       "file": "@angular_material_table.js",
-      "fileHash": "a834772b",
+      "fileHash": "236da3f6",
       "needsInterop": false
     },
     "@angular/material/tooltip": {
       "src": "../../../../../../../node_modules/@angular/material/fesm2022/tooltip.mjs",
       "file": "@angular_material_tooltip.js",
-      "fileHash": "894b3af2",
+      "fileHash": "097132da",
       "needsInterop": false
     },
     "@angular/platform-browser": {
       "src": "../../../../../../../node_modules/@angular/platform-browser/fesm2022/platform-browser.mjs",
       "file": "@angular_platform-browser.js",
-      "fileHash": "730aa97c",
+      "fileHash": "32b9e4a7",
       "needsInterop": false
     },
     "@angular/platform-browser/animations": {
       "src": "../../../../../../../node_modules/@angular/platform-browser/fesm2022/animations.mjs",
       "file": "@angular_platform-browser_animations.js",
-      "fileHash": "ce6f4b76",
+      "fileHash": "38529c40",
       "needsInterop": false
     },
     "@angular/router": {
       "src": "../../../../../../../node_modules/@angular/router/fesm2022/router.mjs",
       "file": "@angular_router.js",
-      "fileHash": "4e9e9ef2",
+      "fileHash": "f92167c4",
       "needsInterop": false
     },
     "rxjs": {
       "src": "../../../../../../../node_modules/rxjs/dist/esm5/index.js",
       "file": "rxjs.js",
-      "fileHash": "b14ef840",
+      "fileHash": "38c46843",
       "needsInterop": false
     },
     "zone.js": {
       "src": "../../../../../../../node_modules/zone.js/fesm2015/zone.js",
       "file": "zone__js.js",
-      "fileHash": "5308fb4d",
+      "fileHash": "3b057c16",
       "needsInterop": true
     }
   },

@@ -45,11 +45,11 @@ ASP.NET Core webhook ──► transactional outbox ──► database-backed du
 - **Decision engine**: nine explicit checks, `ReplyDecisions` with a JSON check record, hard rules for urgent, transactional, sensitive, multi-intent, unsupported-language and attachment-dependent mail.
 - **Approved answers only**: the exact approved text plus a reference signature is sent. The model never composes customer-facing policy.
 - **Safe send**: `Pending → DraftCreated → Sending → Sent` with `SendUnknown` reconciliation (check draft, then search Sent Items) and one automatic reply per inbound email.
-- **Escalation**: routing rules by category/language/priority, SLA due times, claim/assign/reassign history, internal notes, SLA breach detection and priority raise.
+- **Escalation**: routing rules by category/language/priority, SLA due times, claim/assign/reassign history, internal notes, SLA breach detection and priority raise. Escalated messages move to Outlook's `humaninspect` folder; replies sent from Outlook are reconciled into the case and move it to `AwaitingCustomer`.
 - **AI service layer**: concurrency cap, requests-per-minute limiter, per-call timeout, retry with backoff, circuit breaker, JSON validation, token/latency/cost logging.
 - **Staff portal**: dashboard, human review queue, cases and case detail with reply/notes/timeline/recipient authorisation, all emails, FAQ editor/approver, automation controls with global and per-category rules, reply-template settings, and operations (health, subscriptions, dead letters, sync failures, AI usage, settings).
 - **Audit trail**: case history for lifecycle events, audit log for security and configuration changes.
-- **Tests**: 35 unit tests covering the classification contract, safety filter, reference parsing, PII redaction, status transitions, reply subjects and Gemini providers.
+- **Tests**: unit tests cover classification, safety filtering, reference parsing, PII redaction, status transitions, reply subjects, Gemini providers, and Outlook reply matching.
 
 ## Quick start
 
@@ -141,6 +141,8 @@ Watch it become a case, get classified, matched and escalated in the portal. Wit
 | `Auth__TenantId`, `Auth__Audience` | Entra ID validation |
 | `Storage__Root` | Encrypted object-storage root for original HTML bodies |
 | `Dev__AllowInbound` | Allow `/api/dev/inbound` even when Graph is configured |
+
+With Microsoft Graph configured, escalated messages are moved to the shared mailbox folder `humaninspect`. The default watcher and reconciliation scan the Inbox; before loading a message body, the processor checks its current Graph parent folder and skips anything in `humaninspect`, even if it is notified. Replies sent from that mailbox are checked in Sent Items every minute; matching replies close the escalation, unassign the case, and set it to `AwaitingCustomer`. Ensure agents send from the monitored mailbox and that sent messages are saved to its Sent Items folder.
 
 ## FAQ matching: keyword and embedding scoring
 

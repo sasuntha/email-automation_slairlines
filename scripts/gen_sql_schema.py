@@ -58,7 +58,7 @@ index_re = re.compile(
     re.S,
 )
 indexes = []
-for block in index_blocks:
+for block in index_blocks:  
     m = index_re.search(block)
     if not m:
         continue

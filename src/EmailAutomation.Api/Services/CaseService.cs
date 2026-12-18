@@ -141,7 +141,15 @@ public class CaseService(AppDbContext db, ReferenceNumberGenerator references, H
         await EnsureThreadAsync(case_.Id, email.ConversationId, ct);
 
         var reopened = false;
-        if (case_.Status is CaseStatus.Answered or CaseStatus.Resolved)
+        var previousStatus = case_.Status;
+        if (case_.Status == CaseStatus.AwaitingCustomer)
+        {
+            case_.Status = CaseStatus.Reopened;
+            case_.ReopenCount++;
+            await db.SaveChangesAsync(ct);
+            reopened = true;
+        }
+        else if (case_.Status is CaseStatus.Answered or CaseStatus.Resolved)
         {
             var reopenDays = 14;
             if (int.TryParse(await db.SystemSettings.Where(s => s.Key == "reopen.window.days").Select(s => s.Value).FirstOrDefaultAsync(ct), out var days))
@@ -157,7 +165,7 @@ public class CaseService(AppDbContext db, ReferenceNumberGenerator references, H
         }
 
         await history.CaseAsync(case_.Id, email.Id, reopened ? "CaseReopened" : "EmailAttached",
-            reopened ? CaseStatus.Answered.ToString() : case_.Status.ToString(), case_.Status.ToString(),
+            previousStatus.ToString(), case_.Status.ToString(),
             "System", null, $"Matched by {method}", email.CorrelationId, $"Email {email.Id} attached by {method}",
             entityType: "Case", entityId: case_.Id);
         return new CaseMatchResult(case_, method, false, false, false);

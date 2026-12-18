@@ -42,6 +42,25 @@ public class EmailProcessor(
 
         try
         {
+            if (graph.IsConfigured && !email.GraphMessageId.StartsWith("dev-", StringComparison.Ordinal))
+            {
+                var parentFolderId = await graph.GetParentFolderIdAsync(email.GraphMessageId, ct);
+                var humanFolder = await db.OutlookFolders.FirstOrDefaultAsync(f => f.Purpose == "HumanInspect", ct)
+                    ?? throw new InvalidOperationException("HUMAN_INSPECT_FOLDER_NOT_CONFIGURED");
+                humanFolder.GraphFolderId ??= await graph.EnsureFolderAsync(humanFolder.FolderName, ct);
+                await db.SaveChangesAsync(ct);
+                if (IsHumanInspectFolder(parentFolderId, humanFolder.GraphFolderId))
+                {
+                    await SetEmailStatusAsync(email, EmailProcessingStatus.ManuallyHandled, ct);
+                    email.IgnoreReason = "HUMAN_INSPECT_FOLDER";
+                    email.ProcessingLeaseExpiresAt = null;
+                    email.ProcessingWorkerId = null;
+                    await db.SaveChangesAsync(ct);
+                    await FinishAsync(attempt, "SkippedHumanInspect", null, ct);
+                    return;
+                }
+            }
+
             if (string.IsNullOrWhiteSpace(email.BodyText))
                 await HydrateAsync(email, ct);
 
@@ -216,6 +235,11 @@ public class EmailProcessor(
         email.BodyReference = await bodies.SaveAsync(message.BodyHtml, ct);
         await db.SaveChangesAsync(ct);
     }
+
+    public static bool IsHumanInspectFolder(string? parentFolderId, string? humanInspectFolderId) =>
+        !string.IsNullOrWhiteSpace(parentFolderId) &&
+        !string.IsNullOrWhiteSpace(humanInspectFolderId) &&
+        parentFolderId.Equals(humanInspectFolderId, StringComparison.Ordinal);
 
     private static EmailClassification FallbackClassification(Email email, string? error)
     {

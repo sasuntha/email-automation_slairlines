@@ -12,7 +12,7 @@ namespace EmailAutomation.Services;
 public sealed record GraphMessage(
     string Id, string ConversationId, string? InternetMessageId, string? InReplyTo, string? References,
     string FromAddress, string? FromName, string Recipients, string Subject, string BodyHtml,
-    DateTime ReceivedDateTime, bool HasAttachments);
+    DateTime ReceivedDateTime, bool HasAttachments, DateTime? SentDateTime = null);
 
 public sealed record GraphDeltaPage(List<GraphMessage> Messages, string? NextLink, string? DeltaLink);
 
@@ -24,6 +24,7 @@ public sealed class GraphNotConfiguredException : Exception
 public interface IGraphMailboxClient
 {
     bool IsConfigured { get; }
+    Task<string?> GetParentFolderIdAsync(string graphMessageId, CancellationToken ct);
     Task<GraphMessage> GetMessageAsync(string graphMessageId, CancellationToken ct);
     Task<string> CreateReplyDraftAsync(string graphMessageId, string subject, string htmlBody, string[]? to, string[]? cc, string[]? bcc, CancellationToken ct);
     Task SendDraftAsync(string draftMessageId, CancellationToken ct);
@@ -32,6 +33,7 @@ public interface IGraphMailboxClient
     Task MoveAsync(string graphMessageId, string destinationFolderId, CancellationToken ct);
     Task<string> EnsureFolderAsync(string displayName, CancellationToken ct);
     Task<GraphDeltaPage> DeltaAsync(string? deltaLink, CancellationToken ct);
+    Task<GraphDeltaPage> SentItemsAsync(DateTime since, string? nextLink, CancellationToken ct);
     Task<(string Id, DateTime ExpiresAt)> CreateSubscriptionAsync(CancellationToken ct);
     Task RenewSubscriptionAsync(string subscriptionId, DateTime expiresAt, CancellationToken ct);
 }
@@ -78,6 +80,17 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
     }
 
     private static string MailboxPath(string mailbox) => $"/users/{mailbox}";
+
+    public async Task<string?> GetParentFolderIdAsync(string graphMessageId, CancellationToken ct)
+    {
+        var url = $"{Base}{MailboxPath(Mailbox)}/messages/{Uri.EscapeDataString(graphMessageId)}?$select=parentFolderId";
+        using var request = await RequestAsync(HttpMethod.Get, url, ct);
+        using var response = await http.SendAsync(request, ct);
+        var body = await response.Content.ReadAsStringAsync(ct);
+        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"Graph GET message folder failed ({(int)response.StatusCode}): {body}");
+        var root = JsonDocument.Parse(body).RootElement;
+        return root.TryGetProperty("parentFolderId", out var folder) ? folder.GetString() : null;
+    }
 
     public async Task<GraphMessage> GetMessageAsync(string graphMessageId, CancellationToken ct)
     {
@@ -225,6 +238,25 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
         return new GraphDeltaPage(messages, next, delta);
     }
 
+    public async Task<GraphDeltaPage> SentItemsAsync(DateTime since, string? nextLink, CancellationToken ct)
+    {
+        var sentSince = Uri.EscapeDataString(since.ToUniversalTime().ToString("O"));
+        var url = string.IsNullOrWhiteSpace(nextLink)
+            ? $"{Base}{MailboxPath(Mailbox)}/mailFolders/sentitems/messages?$filter=sentDateTime%20ge%20{sentSince}&$orderby=sentDateTime%20asc&$select=id,conversationId,internetMessageId,inReplyTo,references,from,toRecipients,ccRecipients,bccRecipients,subject,body,receivedDateTime,sentDateTime,hasAttachments&$top=50"
+            : nextLink;
+        using var request = await RequestAsync(HttpMethod.Get, url, ct);
+        using var response = await http.SendAsync(request, ct);
+        var body = await response.Content.ReadAsStringAsync(ct);
+        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"Graph Sent Items query failed ({(int)response.StatusCode}): {body}");
+        var root = JsonDocument.Parse(body).RootElement;
+        var messages = new List<GraphMessage>();
+        if (root.TryGetProperty("value", out var value))
+            foreach (var element in value.EnumerateArray())
+                if (element.TryGetProperty("id", out _)) messages.Add(Map(element));
+        var next = root.TryGetProperty("@odata.nextLink", out var n) ? n.GetString() : null;
+        return new GraphDeltaPage(messages, next, null);
+    }
+
     public async Task<(string Id, DateTime ExpiresAt)> CreateSubscriptionAsync(CancellationToken ct)
     {
         var expires = DateTime.UtcNow.AddHours(Math.Min(_options.SubscriptionLifetimeHours, 72));
@@ -289,13 +321,15 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
             e.TryGetProperty("subject", out var s) ? s.GetString() ?? "" : "",
             e.TryGetProperty("body", out var b) ? b.GetProperty("content").GetString() ?? "" : "",
             DateTime.TryParse(e.TryGetProperty("receivedDateTime", out var r) ? r.GetString() : null, out var received) ? received.ToUniversalTime() : DateTime.UtcNow,
-            e.TryGetProperty("hasAttachments", out var ha) && ha.GetBoolean());
+            e.TryGetProperty("hasAttachments", out var ha) && ha.GetBoolean(),
+            DateTime.TryParse(e.TryGetProperty("sentDateTime", out var sent) ? sent.GetString() : null, out var sentAt) ? sentAt.ToUniversalTime() : null);
     }
 }
 
 public class NullGraphMailboxClient : IGraphMailboxClient
 {
     public bool IsConfigured => false;
+    public Task<string?> GetParentFolderIdAsync(string graphMessageId, CancellationToken ct) => throw new GraphNotConfiguredException();
     public Task<GraphMessage> GetMessageAsync(string graphMessageId, CancellationToken ct) => throw new GraphNotConfiguredException();
     public Task<string> CreateReplyDraftAsync(string graphMessageId, string subject, string htmlBody, string[]? to, string[]? cc, string[]? bcc, CancellationToken ct) => throw new GraphNotConfiguredException();
     public Task SendDraftAsync(string draftMessageId, CancellationToken ct) => throw new GraphNotConfiguredException();
@@ -304,6 +338,7 @@ public class NullGraphMailboxClient : IGraphMailboxClient
     public Task MoveAsync(string graphMessageId, string destinationFolderId, CancellationToken ct) => throw new GraphNotConfiguredException();
     public Task<string> EnsureFolderAsync(string displayName, CancellationToken ct) => throw new GraphNotConfiguredException();
     public Task<GraphDeltaPage> DeltaAsync(string? deltaLink, CancellationToken ct) => Task.FromResult(new GraphDeltaPage(new(), null, null));
+    public Task<GraphDeltaPage> SentItemsAsync(DateTime since, string? nextLink, CancellationToken ct) => Task.FromResult(new GraphDeltaPage(new(), null, null));
     public Task<(string Id, DateTime ExpiresAt)> CreateSubscriptionAsync(CancellationToken ct) => throw new GraphNotConfiguredException();
     public Task RenewSubscriptionAsync(string subscriptionId, DateTime expiresAt, CancellationToken ct) => throw new GraphNotConfiguredException();
 }

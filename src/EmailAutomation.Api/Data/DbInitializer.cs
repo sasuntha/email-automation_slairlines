@@ -33,6 +33,9 @@ public static class DbInitializer
             );
         }
 
+        if (!await db.OutlookFolders.AnyAsync(f => f.Purpose == "HumanInspect"))
+            db.OutlookFolders.Add(new OutlookFolder { FolderName = "humaninspect", Purpose = "HumanInspect" });
+
         if (!await db.EscalationRoutingRules.AnyAsync())
         {
             db.EscalationRoutingRules.AddRange(

@@ -138,6 +138,7 @@ public class StatusRuleTests
     {
         Assert.True(StatusRules.CanTransition(EmailProcessingStatus.Received, EmailProcessingStatus.Queued));
         Assert.True(StatusRules.CanTransition(EmailProcessingStatus.Classified, EmailProcessingStatus.AutoReplyPending));
+        Assert.True(StatusRules.CanTransition(EmailProcessingStatus.Processing, EmailProcessingStatus.ManuallyHandled));
         Assert.False(StatusRules.CanTransition(EmailProcessingStatus.AutoReplied, EmailProcessingStatus.PendingHuman));
     }
 
@@ -146,7 +147,21 @@ public class StatusRuleTests
     {
         Assert.True(StatusRules.CanTransition(CaseStatus.New, CaseStatus.Answered));
         Assert.True(StatusRules.CanTransition(CaseStatus.Answered, CaseStatus.Reopened));
+        Assert.True(StatusRules.CanTransition(CaseStatus.AwaitingCustomer, CaseStatus.Reopened));
+        Assert.True(StatusRules.CanTransition(CaseStatus.Reopened, CaseStatus.Answered));
         Assert.False(StatusRules.CanTransition(CaseStatus.Closed, CaseStatus.Reopened));
+    }
+}
+
+public class HumanInspectFolderTests
+{
+    [Fact]
+    public void RecognizesExactHumanInspectFolderId()
+    {
+        Assert.True(EmailProcessor.IsHumanInspectFolder("folder-id", "folder-id"));
+        Assert.False(EmailProcessor.IsHumanInspectFolder("folder-id", "FOLDER-ID"));
+        Assert.False(EmailProcessor.IsHumanInspectFolder("other-folder", "folder-id"));
+        Assert.False(EmailProcessor.IsHumanInspectFolder(null, "folder-id"));
     }
 }
 
