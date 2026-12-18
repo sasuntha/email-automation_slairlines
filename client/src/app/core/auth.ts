@@ -1,4 +1,4 @@
-import { inject, Injectable, signal } from '@angular/core';
+import { inject, Injectable, isDevMode, signal } from '@angular/core';
 import { HttpInterceptorFn } from '@angular/common/http';
 
 @Injectable({ providedIn: 'root' })
@@ -8,6 +8,8 @@ export class Auth {
 }
 
 export const authInterceptor: HttpInterceptorFn = (req, next) => {
+  if (!isDevMode()) return next(req);
+
   const auth = inject(Auth);
   const headers = req.headers
     .set('X-Dev-Role', auth.role())

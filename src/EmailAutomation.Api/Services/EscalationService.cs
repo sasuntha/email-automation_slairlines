@@ -20,7 +20,7 @@ public class EscalationService(AppDbContext db, SettingsService settings, Histor
         };
         db.HumanEscalations.Add(escalation);
 
-        if (case_.Status is CaseStatus.New or CaseStatus.Answered or CaseStatus.Reopened or CaseStatus.InProgress)
+        if (case_.Status is CaseStatus.New or CaseStatus.Answered or CaseStatus.Reopened or CaseStatus.InProgress or CaseStatus.AwaitingCustomer)
             await SetCaseStatusAsync(case_, CaseStatus.PendingHuman, actorType, actorId, reason, ct);
 
         if (email.ProcessingStatus is not (EmailProcessingStatus.Ignored or EmailProcessingStatus.Failed or EmailProcessingStatus.Held or EmailProcessingStatus.ManuallyHandled))

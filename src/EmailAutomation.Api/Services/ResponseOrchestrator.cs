@@ -42,8 +42,25 @@ public class OutboxService(AppDbContext db)
     }
 }
 
-public class OutlookSyncService(AppDbContext db, IGraphMailboxClient graph)
+public class OutlookSyncService(AppDbContext db, IGraphMailboxClient graph, ILogger<OutlookSyncService> logger)
 {
+    public async Task<bool> IsInHumanInspectFolderAsync(Email email, CancellationToken ct)
+    {
+        if (!graph.IsConfigured || email.GraphMessageId.StartsWith("dev-", StringComparison.Ordinal))
+            return false;
+
+        var humanFolder = await db.OutlookFolders.FirstOrDefaultAsync(f => f.Purpose == "HumanInspect", ct)
+            ?? throw new InvalidOperationException("HUMAN_INSPECT_FOLDER_NOT_CONFIGURED");
+        humanFolder.GraphFolderId ??= await graph.EnsureFolderAsync(humanFolder.FolderName, ct);
+        await db.SaveChangesAsync(ct);
+
+        var parentFolderId = await graph.GetParentFolderIdAsync(email.GraphMessageId, ct);
+        if (string.IsNullOrWhiteSpace(parentFolderId))
+            throw new InvalidOperationException("MESSAGE_PARENT_FOLDER_UNKNOWN");
+
+        return EmailProcessor.IsHumanInspectFolder(parentFolderId, humanFolder.GraphFolderId);
+    }
+
     public async Task EnqueueFolderMoveAsync(long emailId, string folderPurpose, CancellationToken ct)
     {
         db.OutlookSyncActions.Add(new OutlookSyncAction { EmailId = emailId, ActionType = SyncActionType.FolderMove, FolderName = folderPurpose });
@@ -62,10 +79,21 @@ public class OutlookSyncService(AppDbContext db, IGraphMailboxClient graph)
             try
             {
                 var email = await db.Emails.FirstAsync(e => e.Id == action.EmailId, ct);
+                if (!string.Equals(action.FolderName, "HumanInspect", StringComparison.OrdinalIgnoreCase) &&
+                    await IsInHumanInspectFolderAsync(email, ct))
+                {
+                    action.Status = SyncStatus.Skipped;
+                    action.LastError = "MESSAGE_IN_HUMAN_INSPECT";
+                    action.UpdatedAt = DateTime.UtcNow;
+                    await db.SaveChangesAsync(ct);
+                    continue;
+                }
+
                 var folder = await db.OutlookFolders.FirstAsync(f => f.Purpose == action.FolderName, ct);
-                folder.GraphFolderId ??= await graph.EnsureFolderAsync(folder.FolderName, ct);
+                var destinationFolderId = folder.GraphFolderId ?? await graph.EnsureFolderAsync(folder.FolderName, ct);
+                folder.GraphFolderId = destinationFolderId;
                 await db.SaveChangesAsync(ct);
-                await graph.MoveAsync(email.GraphMessageId, folder.GraphFolderId, ct);
+                await graph.MoveAsync(email.GraphMessageId, destinationFolderId, ct);
                 action.Status = SyncStatus.Done;
                 action.UpdatedAt = DateTime.UtcNow;
             }
@@ -75,6 +103,9 @@ public class OutlookSyncService(AppDbContext db, IGraphMailboxClient graph)
                 action.LastError = ex.Message;
                 action.Status = action.Attempts >= 5 ? SyncStatus.Failed : SyncStatus.Retrying;
                 action.UpdatedAt = DateTime.UtcNow;
+                if (action.Status == SyncStatus.Failed)
+                    logger.LogCritical(ex, "Outlook move for email {EmailId} to {FolderName} failed after {Attempts} attempts",
+                        action.EmailId, action.FolderName, action.Attempts);
             }
             await db.SaveChangesAsync(ct);
         }
@@ -110,7 +141,7 @@ public sealed record ReplyRecipients(List<string> To, List<string> Cc, List<stri
 
 public class ResponseOrchestrator(AppDbContext db, IGraphMailboxClient graph, HistoryService history,
     EscalationService escalations, SettingsService settings, OutboxService outbox, OutlookSyncService sync,
-    CaseService cases, FileBodyStore bodies)
+    CaseService cases)
 {
     public const string Signature = "This is an automated reply from SriLankan Airlines. To reach a team member, reply to this email and quote your reference number.";
 
@@ -147,28 +178,6 @@ public class ResponseOrchestrator(AppDbContext db, IGraphMailboxClient graph, Hi
         return reply;
     }
 
-    public async Task<OutgoingReply> QueueHumanReplyAsync(Case case_, string bodyText, string actor, string idempotencyKey,
-        string? recipients, bool resolveAfterSend, CancellationToken ct)
-    {
-        var existing = await db.OutgoingReplies.FirstOrDefaultAsync(r => r.IdempotencyKey == idempotencyKey, ct);
-        if (existing is not null) return existing;
-
-        var latestEmailId = await db.Emails.Where(e => e.CaseId == case_.Id && e.Direction == EmailDirection.In)
-            .OrderByDescending(e => e.ReceivedAt).Select(e => (long?)e.Id).FirstOrDefaultAsync(ct);
-        var reply = new OutgoingReply
-        {
-            CaseId = case_.Id, EmailId = latestEmailId,
-            IdempotencyKey = idempotencyKey, ReplyType = ReplyType.Human, Body = bodyText,
-            CreatedBy = actor, Recipients = recipients, ResolveAfterSend = resolveAfterSend
-        };
-        db.OutgoingReplies.Add(reply);
-        await db.SaveChangesAsync(ct);
-        await outbox.EnqueueAsync("send-reply", new { replyId = reply.Id }, ct);
-        await history.CaseAsync(case_.Id, reply.EmailId, "HumanReplyQueued", null, null, "User", actor,
-            "Agent reply queued", null, $"Reply {reply.Id}", entityType: "Reply", entityId: reply.Id);
-        return reply;
-    }
-
     public async Task SendPendingAsync(int max, CancellationToken ct)
     {
         var pending = await db.OutgoingReplies
@@ -190,6 +199,12 @@ public class ResponseOrchestrator(AppDbContext db, IGraphMailboxClient graph, Hi
         if (claimed == 0) return;
         reply.SendStatus = SendStatus.DraftCreated;
 
+        if (reply.ReplyType == ReplyType.Human)
+        {
+            await CancelPortalReplyAsync(reply, ct);
+            return;
+        }
+
         if (!graph.IsConfigured)
         {
             reply.SendStatus = SendStatus.Failed;
@@ -203,8 +218,11 @@ public class ResponseOrchestrator(AppDbContext db, IGraphMailboxClient graph, Hi
 
         try
         {
-            var email = reply.EmailId is null ? null : await db.Emails.AsNoTracking().FirstAsync(e => e.Id == reply.EmailId, ct);
+            var email = reply.EmailId is null ? null : await db.Emails.FirstAsync(e => e.Id == reply.EmailId, ct);
             var case_ = reply.CaseId is null ? null : await db.Cases.FirstAsync(c => c.Id == reply.CaseId, ct);
+
+            if (email is not null && await CancelAutoReplyForHumanHandlingAsync(reply, email, case_, ct))
+                return;
 
             if (string.IsNullOrWhiteSpace(reply.DraftMessageId))
             {
@@ -223,6 +241,9 @@ public class ResponseOrchestrator(AppDbContext db, IGraphMailboxClient graph, Hi
                 .ExecuteUpdateAsync(s => s.SetProperty(r => r.SendStatus, SendStatus.Sending), ct);
             if (sending == 0) return;
 
+            if (email is not null && await CancelAutoReplyForHumanHandlingAsync(reply, email, case_, ct))
+                return;
+
             await graph.SendDraftAsync(reply.DraftMessageId, ct);
 
             reply.SendStatus = SendStatus.Sent;
@@ -240,17 +261,6 @@ public class ResponseOrchestrator(AppDbContext db, IGraphMailboxClient graph, Hi
                     await cases.SetStatusAsync(case_.Id, CaseStatus.Answered, "System", null, "Automated reply sent", ct);
                 await sync.EnqueueFolderMoveAsync(email.Id, "Automated", ct);
             }
-            else if (reply.ReplyType == ReplyType.Human && case_ is not null)
-            {
-                if (StatusRules.CanTransition(case_.Status, CaseStatus.AwaitingCustomer))
-                    await cases.SetStatusAsync(case_.Id, CaseStatus.AwaitingCustomer, "User", reply.CreatedBy, "Customer reply sent", ct);
-                if (reply.ResolveAfterSend)
-                {
-                    try { await cases.ResolveAsync(case_.Id, reply.CreatedBy ?? "agent", "Answered by agent", ct); }
-                    catch (InvalidOperationException) { }
-                }
-                if (email is not null) await sync.EnqueueFolderMoveAsync(email.Id, "HumanSupport", ct);
-            }
 
             await history.CaseAsync(reply.CaseId, reply.EmailId, "ReplySent", null, SendStatus.Sent.ToString(),
                 reply.ReplyType == ReplyType.Auto ? "System" : "User", reply.CreatedBy, null, null,
@@ -258,6 +268,8 @@ public class ResponseOrchestrator(AppDbContext db, IGraphMailboxClient graph, Hi
         }
         catch (Exception ex)
         {
+            if (reply.SendStatus == SendStatus.Cancelled) throw;
+
             reply.Attempts++;
             reply.ErrorMessage = ex.Message;
             var unknown = ex is TaskCanceledException || ex is TimeoutException || ex.Message.Contains("timeout", StringComparison.OrdinalIgnoreCase);
@@ -272,12 +284,61 @@ public class ResponseOrchestrator(AppDbContext db, IGraphMailboxClient graph, Hi
         }
     }
 
+    private async Task<bool> CancelAutoReplyForHumanHandlingAsync(OutgoingReply reply, Email email, Case? case_, CancellationToken ct)
+    {
+        if (reply.ReplyType != ReplyType.Auto) return false;
+
+        string? reason = null;
+        if (await sync.IsInHumanInspectFolderAsync(email, ct))
+            reason = "HUMAN_INSPECT_FOLDER";
+        else if (case_ is not null && await CaseHumanInvolvement.ExistsAsync(db, case_.Id, ct))
+            reason = "CASE_WITH_HUMAN";
+        if (reason is null) return false;
+
+        var previousStatus = email.ProcessingStatus;
+        var nextStatus = reason == "CASE_WITH_HUMAN"
+            ? EmailProcessingStatus.PendingHuman
+            : EmailProcessingStatus.ManuallyHandled;
+        if (StatusRules.CanTransition(previousStatus, nextStatus))
+            email.ProcessingStatus = nextStatus;
+        if (reason == "HUMAN_INSPECT_FOLDER")
+            email.IgnoreReason = reason;
+        email.ProcessingLeaseExpiresAt = null;
+        email.ProcessingWorkerId = null;
+        reply.SendStatus = SendStatus.Cancelled;
+        reply.ErrorMessage = $"Automatic reply cancelled: {reason}.";
+        await db.SaveChangesAsync(ct);
+        if (reason == "CASE_WITH_HUMAN" && case_ is not null)
+            await escalations.EscalateAsync(email, case_, reason, "A human is already handling this case.",
+                case_.Priority, "System", null, ct);
+        else
+            await history.CaseAsync(email.CaseId, email.Id, "AutoReplyCancelled", previousStatus.ToString(),
+                email.ProcessingStatus.ToString(), "System", null, reason, email.CorrelationId,
+                $"Reply {reply.Id} was not sent", entityType: "Reply", entityId: reply.Id);
+        return true;
+    }
+
     private async Task ReconcileAsync(OutgoingReply reply, CancellationToken ct)
     {
         try
         {
             if (!string.IsNullOrWhiteSpace(reply.DraftMessageId) && await graph.DraftExistsAsync(reply.DraftMessageId, ct))
             {
+                if (reply.ReplyType == ReplyType.Human)
+                {
+                    await CancelPortalReplyAsync(reply, ct);
+                    return;
+                }
+
+                var email = reply.ReplyType == ReplyType.Auto && reply.EmailId is not null
+                    ? await db.Emails.FirstAsync(e => e.Id == reply.EmailId, ct)
+                    : null;
+                var case_ = reply.ReplyType == ReplyType.Auto && reply.CaseId is not null
+                    ? await db.Cases.FirstAsync(c => c.Id == reply.CaseId, ct)
+                    : null;
+                if (email is not null && await CancelAutoReplyForHumanHandlingAsync(reply, email, case_, ct))
+                    return;
+
                 await graph.SendDraftAsync(reply.DraftMessageId, ct);
                 reply.SendStatus = SendStatus.Sent;
                 reply.GraphSentMessageId = reply.DraftMessageId;
@@ -301,7 +362,19 @@ public class ResponseOrchestrator(AppDbContext db, IGraphMailboxClient graph, Hi
         {
             reply.ErrorMessage = ex.Message;
             await db.SaveChangesAsync(ct);
+            if (reply.SendStatus == SendStatus.Cancelled) throw;
         }
+    }
+
+    private async Task CancelPortalReplyAsync(OutgoingReply reply, CancellationToken ct)
+    {
+        var previousStatus = reply.SendStatus;
+        reply.SendStatus = SendStatus.Cancelled;
+        reply.ErrorMessage = "Portal replies are disabled. Send customer replies from the monitored Outlook mailbox.";
+        await db.SaveChangesAsync(ct);
+        await history.CaseAsync(reply.CaseId, reply.EmailId, "PortalReplyCancelled", previousStatus.ToString(),
+            SendStatus.Cancelled.ToString(), "System", null, "OUTLOOK_ONLY", null,
+            $"Reply {reply.Id} was not sent", entityType: "Reply", entityId: reply.Id);
     }
 
     private async Task EscalateTechnicalAsync(OutgoingReply reply, string reason, CancellationToken ct)

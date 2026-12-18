@@ -31,6 +31,13 @@ import { formatDate as fmtDate, priorityClass as priorityCls, slaState as slaSta
       <app-kpi label="AI spend (30d)" [value]="'USD ' + (usage()?.TotalCost ?? 0).toFixed(2)" [sub]="'Avg latency ' + (usage()?.AvgLatencyMs ?? 0) + ' ms'" icon="payments" accent="gold" />
     </div>
 
+    @if (syncFailures().length > 0) {
+      <div class="card" role="alert" style="margin-top:16px;border:1px solid #b42318">
+        <div class="card-header"><div class="card-title">Action required: Outlook folder moves failed</div><span class="chip chip-red">{{ syncFailures().length }}</span></div>
+        <div class="card-body">After five attempts, these messages may not be in their intended folders. Review the failed moves below and handle the messages manually.</div>
+      </div>
+    }
+
     <div class="grid grid-2" style="margin-top:16px">
       <div class="card">
         <div class="card-header"><div class="card-title">System health</div><span class="chip" [class]="health()?.status === 'ok' ? 'chip-green' : 'chip-red'">{{ health()?.status }}</span></div>
@@ -99,7 +106,7 @@ import { formatDate as fmtDate, priorityClass as priorityCls, slaState as slaSta
     <div class="card" style="margin-top:16px">
       <div class="card-header"><div class="card-title">Reply email template</div><span class="chip chip-navy">reply.htmlTemplate</span></div>
       <div class="card-body">
-        <p class="muted small" style="margin:0 0 8px">Corporate HTML wrapper applied to every outgoing reply (automatic and agent). Use <span class="mono">{{ bodyPlaceholder }}</span> for the answer content and <span class="mono">{{ refPlaceholder }}</span> for the reference number. Leave empty to use the built-in plain wrapper.</p>
+        <p class="muted small" style="margin:0 0 8px">Corporate HTML wrapper applied to automatic replies. Use <span class="mono">{{ bodyPlaceholder }}</span> for the answer content and <span class="mono">{{ refPlaceholder }}</span> for the reference number. Leave empty to use the built-in plain wrapper.</p>
         <textarea class="textarea" [(ngModel)]="replyTemplate" rows="8" placeholder="<div style='font-family:Segoe UI,Arial,sans-serif'>{{ bodyPlaceholder }}<br/>Ref: {{ refPlaceholder }}</div>" style="font-family:monospace;font-size:12px"></textarea>
         <div class="row" style="margin-top:8px;justify-content:flex-end">
           <button class="btn btn-gold" (click)="saveTemplate()"><mat-icon>save</mat-icon> Save template</button>

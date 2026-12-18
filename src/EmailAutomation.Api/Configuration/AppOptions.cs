@@ -32,7 +32,7 @@ public class AiOptions
     public int MaxOutputTokens { get; set; } = 300;
     public int CircuitFailureThreshold { get; set; } = 5;
     public int CircuitOpenSeconds { get; set; } = 60;
-    public string PromptVersion { get; set; } = "slk-classifier-v1";
+    public string PromptVersion { get; set; } = "slk-classifier-v2";
     /// <summary>Provider-specific embedding model name. Empty disables embedding matching.</summary>
     public string EmbeddingModel { get; set; } = "text-embedding-3-small";
     public string EmbeddingDeployment { get; set; } = "text-embedding-3-small";

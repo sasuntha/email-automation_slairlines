@@ -48,13 +48,18 @@ agent-browser click "@$FIRSTROW" >/dev/null 2>&1
 sleep 3
 echo "case url: $(agent-browser get url 2>/dev/null | tail -1)"
 agent-browser screenshot /tmp/render/02_case_overview.png >/dev/null 2>&1
-REPLYTAB=$(agent-browser snapshot -i -c 2>/dev/null | rg 'Reply & notes' | rg -o 'ref=e\d+' | head -1 | cut -d= -f2)
-echo "reply tab ref: $REPLYTAB"
-agent-browser click "@$REPLYTAB" >/dev/null 2>&1
+NOTESTAB=$(agent-browser snapshot -i -c 2>/dev/null | rg 'Notes' | rg -o 'ref=e\d+' | head -1 | cut -d= -f2)
+echo "notes tab ref: $NOTESTAB"
+agent-browser click "@$NOTESTAB" >/dev/null 2>&1
 sleep 2
-echo "=== reply form fields ==="
-agent-browser snapshot 2>/dev/null | rg -i "To \(authorised|Cc \(authorised|Bcc \(authorised|Message|Resolve the case" | head -6
-agent-browser screenshot /tmp/render/03_case_reply.png >/dev/null 2>&1
+echo "=== Outlook-only case notes ==="
+NOTES_SNAPSHOT=$(agent-browser snapshot 2>/dev/null)
+echo "$NOTES_SNAPSHOT" | rg -i "Reply history \(read only\)|Internal notes" | head -4
+if echo "$NOTES_SNAPSHOT" | rg -q "Send reply"; then
+  echo "Portal reply action is still visible"
+  exit 1
+fi
+agent-browser screenshot /tmp/render/03_case_notes.png >/dev/null 2>&1
 
 agent-browser open http://127.0.0.1:4200/operations >/dev/null 2>&1
 sleep 3

@@ -17,7 +17,7 @@ public enum Priority { Urgent, High, Normal, Low }
 
 public enum DecisionType { AutoReply, Escalate, Hold, Ignore }
 
-public enum SendStatus { Pending, DraftCreated, Sending, Sent, SendUnknown, Failed }
+public enum SendStatus { Pending, DraftCreated, Sending, Sent, SendUnknown, Failed, Cancelled }
 
 public enum ReplyType { Auto, Acknowledgement, Human }
 

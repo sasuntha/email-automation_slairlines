@@ -37,9 +37,6 @@ public sealed record FaqCreateRequest(long? FaqId, long CategoryId, string Inten
 public sealed record RuleUpdate(long? CategoryId, long? QuestionId, string LanguageCode, bool AutoReplyEnabled,
     decimal MinClassificationConfidence, decimal MinMatchScore, string Mode);
 
-public sealed record ReplyRequest(string BodyText, string? To, string? Cc, string? Bcc, bool ResolveAfterSend,
-    string IdempotencyKey, string? OverrideReason);
-
 public sealed record AssignRequest(string AgentId, string? Reason);
 
 public sealed record AuthoriseRequest(string Reason);

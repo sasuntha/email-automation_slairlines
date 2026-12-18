@@ -101,6 +101,19 @@ public class SafetyFilterTests
         var result = MessageSafety.Evaluate(New("a@b.com", "Empty", ""), "", new HashSet<string>());
         Assert.True(result.Ignore);
         Assert.Equal("EMPTY_BODY", result.Reason);
+        Assert.True(result.RequiresHumanReview);
+    }
+
+    [Fact]
+    public void RoutesAttachmentOnlyAndOversizedMessagesToHumanReview()
+    {
+        var attachmentOnly = MessageSafety.Evaluate(New("a@b.com", "Documents", "", attachments: true), "", new HashSet<string>());
+        var oversized = MessageSafety.Evaluate(New("a@b.com", "Long message", new string('x', 200_001)), "", new HashSet<string>());
+
+        Assert.Equal("ATTACHMENT_ONLY", attachmentOnly.Reason);
+        Assert.True(attachmentOnly.RequiresHumanReview);
+        Assert.Equal("OVERSIZED", oversized.Reason);
+        Assert.True(oversized.RequiresHumanReview);
     }
 
     [Fact]
@@ -139,6 +152,7 @@ public class StatusRuleTests
         Assert.True(StatusRules.CanTransition(EmailProcessingStatus.Received, EmailProcessingStatus.Queued));
         Assert.True(StatusRules.CanTransition(EmailProcessingStatus.Classified, EmailProcessingStatus.AutoReplyPending));
         Assert.True(StatusRules.CanTransition(EmailProcessingStatus.Processing, EmailProcessingStatus.ManuallyHandled));
+        Assert.True(StatusRules.CanTransition(EmailProcessingStatus.AutoReplyPending, EmailProcessingStatus.ManuallyHandled));
         Assert.False(StatusRules.CanTransition(EmailProcessingStatus.AutoReplied, EmailProcessingStatus.PendingHuman));
     }
 

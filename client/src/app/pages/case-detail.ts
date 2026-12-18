@@ -138,27 +138,16 @@ import { formatDate as fmtDate, priorityClass as priorityCls, slaState as slaSta
             </div>
           }
 
-          @case ('reply') {
+          @case ('notes') {
             <div class="card-body grid grid-2-1">
               <div>
-                <div class="section-title">Reply to the customer</div>
-                <div class="field"><label>To (authorised participants only)</label><input class="input" [(ngModel)]="to" placeholder="Default: latest sender, if authorised" /></div>
-                <div class="field" style="margin-top:8px"><label>Cc (authorised participants only, separated by ;)</label><input class="input" [(ngModel)]="cc" /></div>
-                <div class="field" style="margin-top:8px"><label>Bcc (authorised participants only, separated by ;)</label><input class="input" [(ngModel)]="bcc" /></div>
-                <div class="field" style="margin-top:12px"><label>Message</label><textarea class="textarea" [(ngModel)]="replyBody" placeholder="Write the reply. The reference number and threading are added automatically."></textarea></div>
-                <label class="checkbox" style="margin-top:12px"><input type="checkbox" [(ngModel)]="resolveAfter" /> Resolve the case after sending</label>
-                <div class="row" style="margin-top:14px">
-                  <button class="btn btn-gold" (click)="sendReply()" [disabled]="!replyBody.trim()"><mat-icon>send</mat-icon> Send reply</button>
-                  <span class="muted small">Idempotency key protects against double submission.</span>
-                </div>
-
-                <div class="section-title" style="margin-top:22px">Previous replies</div>
+                <div class="section-title">Reply history (read only)</div>
                 @for (r of c.Replies; track r.Id) {
                   <div class="card" style="box-shadow:none;margin-bottom:8px"><div class="card-body" style="padding:10px 12px">
                     <div class="row" style="justify-content:space-between"><span class="chip" [class]="statusClass(r.Status)">{{ r.Type }} · {{ r.Status }}</span><span class="muted small">{{ formatDate(r.CreatedAt) }}</span></div>
                     <div class="small" style="white-space:pre-wrap;margin-top:6px;color:#334155">{{ r.Body }}</div>
                   </div></div>
-                } @empty { <p class="muted small">No reply has been sent.</p> }
+                } @empty { <p class="muted small">No replies are recorded.</p> }
               </div>
               <div>
                 <div class="section-title">Internal notes</div>
@@ -192,18 +181,13 @@ export class CaseDetail implements OnInit {
   private dialog = inject(MatDialog);
   readonly loading = signal(true);
   readonly case = signal<any>(null);
-  readonly tab = signal<'overview' | 'timeline' | 'reply'>('overview');
+  readonly tab = signal<'overview' | 'timeline' | 'notes'>('overview');
   readonly tabs = [
     { id: 'overview' as const, label: 'Overview' },
     { id: 'timeline' as const, label: 'Timeline' },
-    { id: 'reply' as const, label: 'Reply & notes' },
+    { id: 'notes' as const, label: 'Notes' },
   ];
   readonly emailBody = signal<string | null>(null);
-  replyBody = '';
-  cc = '';
-  bcc = '';
-  to = '';
-  resolveAfter = false;
   noteBody = '';
 
   ngOnInit(): void { this.load(); }
@@ -214,8 +198,6 @@ export class CaseDetail implements OnInit {
     this.api.get<any>(`/cases/${reference}`).subscribe({
       next: (c) => {
         this.case.set(c);
-        const latest = (c.Emails ?? []).filter((e: any) => e.Direction === 'In').sort((a: any, b: any) => new Date(b.ReceivedAt).getTime() - new Date(a.ReceivedAt).getTime())[0];
-        this.to = latest?.SenderAddress ?? '';
         this.loading.set(false);
       },
       error: () => { this.loading.set(false); this.toast.error('Case not found.'); },
@@ -246,22 +228,6 @@ export class CaseDetail implements OnInit {
         next: () => { this.toast.success(`Assigned to ${result.agent}`); this.load(); },
         error: (e) => this.toast.error(e.error?.error?.message ?? 'Could not assign the case.'),
       });
-    });
-  }
-
-  sendReply(): void {
-    const c = this.case();
-    if (!this.replyBody.trim()) return;
-    this.api.post<any>(`/cases/${c.Id}/reply`, {
-      bodyText: this.replyBody,
-      to: this.to || null,
-      cc: this.cc || null,
-      bcc: this.bcc || null,
-      resolveAfterSend: this.resolveAfter,
-      idempotencyKey: `ui-${crypto.randomUUID()}`,
-    }, { 'If-Match': String(c.Version) }).subscribe({
-      next: () => { this.toast.success('Reply queued'); this.replyBody = ''; this.cc = ''; this.bcc = ''; this.load(); },
-      error: (e) => this.toast.error(e.error?.error?.message ?? 'Could not send the reply.'),
     });
   }
 

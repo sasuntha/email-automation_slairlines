@@ -98,72 +98,8 @@ public static class CasesEndpoints
                 classification, decision, match, escalation));
         });
 
-        group.MapPost("/{id:long}/reply", async (long id, [FromBody] ReplyRequest body, ClaimsPrincipal user,
-            AppDbContext db, ResponseOrchestrator responses, AuditService audit, HttpContext http, CancellationToken ct) =>
-        {
-            var case_ = await db.Cases.Include(c => c.Participants).Include(c => c.Emails).FirstOrDefaultAsync(c => c.Id == id, ct);
-            if (case_ is null) return ApiError.Result("NOT_FOUND", "Case not found.", 404);
-            if (case_.Status == CaseStatus.Closed) return ApiError.Result("CASE_CLOSED", "A closed case cannot receive a reply. Create a linked case.", 409);
-            if (string.IsNullOrWhiteSpace(body.BodyText)) return ApiError.Result("VALIDATION_FAILED", "bodyText is required.", 400);
-            if (body.BodyText.Length > 20000) return ApiError.Result("VALIDATION_FAILED", "bodyText is too long.", 400);
-
-            var ifMatch = http.Request.Headers.IfMatch.FirstOrDefault()?.Trim('"', ' ');
-            if (string.IsNullOrWhiteSpace(ifMatch))
-                return ApiError.Result("VALIDATION_FAILED", "If-Match header is required.", 400);
-            if (!long.TryParse(ifMatch, out var version) || version != case_.Version)
-                return Results.Json(new { error = new { code = "CONFLICT", message = "The case was modified by someone else.", currentVersion = case_.Version } }, statusCode: 412);
-
-            var idempotencyKey = http.Request.Headers["Idempotency-Key"].FirstOrDefault() ?? body.IdempotencyKey;
-            if (string.IsNullOrWhiteSpace(idempotencyKey))
-                return ApiError.Result("VALIDATION_FAILED", "Idempotency-Key header or idempotencyKey body field is required.", 400);
-
-            var existing = await db.OutgoingReplies.FirstOrDefaultAsync(r => r.IdempotencyKey == idempotencyKey, ct);
-            if (existing is not null)
-                return Results.Accepted(null, new { replyId = existing.Id, sendStatus = existing.SendStatus.ToString(), caseStatus = case_.Status.ToString(), rowVersion = case_.Version });
-
-            var latestInbound = case_.Emails.Where(e => e.Direction == EmailDirection.In).OrderByDescending(e => e.ReceivedAt).FirstOrDefault();
-            var actor = user.Identity?.Name ?? "unknown";
-            var role = user.FindFirst(ClaimTypes.Role)?.Value ?? "";
-            var recipients = new List<string>();
-            var allowedParticipants = case_.Participants.Where(p => p.AuthorisationStatus == AuthorisationStatus.Authorised)
-                .Select(p => p.EmailAddress).ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-            if (!string.IsNullOrWhiteSpace(body.To))
-            {
-                foreach (var address in CaseService.SplitAddresses(body.To))
-                {
-                    if (allowedParticipants.Contains(address)) recipients.Add(address);
-                    else if (body.OverrideReason is not null && role is "Supervisor" or "Administrator")
-                    {
-                        recipients.Add(address);
-                        await audit.WriteAsync(actor, "REPLY_RECIPIENT_OVERRIDE", "Case", case_.Id, null, address, null, body.OverrideReason);
-                    }
-                    else return ApiError.Result("RECIPIENT_NOT_ALLOWED", $"{address} is not an authorised participant.", 403);
-                }
-            }
-            else if (latestInbound is not null && allowedParticipants.Contains(latestInbound.SenderAddress))
-            {
-                recipients.Add(latestInbound.SenderAddress);
-            }
-            if (string.IsNullOrWhiteSpace(body.To) && recipients.Count == 0)
-                return ApiError.Result("RECIPIENT_NOT_ALLOWED", "No authorised recipient is available for this case.", 403);
-
-            if (!string.IsNullOrWhiteSpace(body.Cc))
-                foreach (var address in CaseService.SplitAddresses(body.Cc))
-                    if (!allowedParticipants.Contains(address))
-                        return ApiError.Result("RECIPIENT_NOT_ALLOWED", $"{address} is not an authorised participant.", 403);
-            if (!string.IsNullOrWhiteSpace(body.Bcc))
-                foreach (var address in CaseService.SplitAddresses(body.Bcc))
-                    if (!allowedParticipants.Contains(address))
-                        return ApiError.Result("RECIPIENT_NOT_ALLOWED", $"{address} is not an authorised participant.", 403);
-
-            var ccList = string.IsNullOrWhiteSpace(body.Cc) ? [] : CaseService.SplitAddresses(body.Cc).ToList();
-            var bccList = string.IsNullOrWhiteSpace(body.Bcc) ? [] : CaseService.SplitAddresses(body.Bcc).ToList();
-            var reply = await responses.QueueHumanReplyAsync(case_, body.BodyText, actor, idempotencyKey,
-                new ReplyRecipients(recipients, ccList, bccList).ToJson(), body.ResolveAfterSend, ct);
-            await audit.WriteAsync(actor, "HUMAN_REPLY_QUEUED", "Reply", reply.Id, null, case_.ReferenceNo);
-            return Results.Accepted(null, new { replyId = reply.Id, sendStatus = reply.SendStatus.ToString(), caseStatus = case_.Status.ToString(), rowVersion = case_.Version });
-        });
+        group.MapPost("/{id:long}/reply", () =>
+            ApiError.Result("OUTLOOK_ONLY", "Send customer replies from the monitored Outlook mailbox.", 410));
 
         group.MapPost("/{id:long}/participants/{participantId:long}/authorise", async (long id, long participantId,
             [FromBody] AuthoriseRequest body, ClaimsPrincipal user, AppDbContext db, HistoryService history, AuditService audit, CancellationToken ct) =>

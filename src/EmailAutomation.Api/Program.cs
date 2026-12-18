@@ -8,6 +8,7 @@ using EmailAutomation.Services;
 using EmailAutomation.Workers;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
@@ -90,6 +91,24 @@ builder.Services.AddHostedService<SentReplyReconciliationWorker>();
 builder.Services.AddHostedService<SubscriptionRenewalWorker>();
 
 var auth = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();
+var configuredRoles = (auth.ValidRoles ?? Array.Empty<string>()).DefaultIfEmpty("Administrator").ToArray();
+if (builder.Environment.IsProduction())
+{
+    if (!auth.Mode.Equals("EntraId", StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException("Production requires Auth:Mode=EntraId.");
+    if (string.IsNullOrWhiteSpace(auth.TenantId) || string.IsNullOrWhiteSpace(auth.Audience))
+        throw new InvalidOperationException("Production requires Auth:TenantId and Auth:Audience.");
+    if (configuredRoles.Length != 1 || !configuredRoles[0].Equals("Administrator", StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException("Production requires Auth:ValidRoles to contain only Administrator.");
+}
+
+void AddConfiguredRolePolicy(AuthorizationPolicyBuilder policy, params string[] policyRoles)
+{
+    var allowedRoles = policyRoles.Intersect(configuredRoles, StringComparer.OrdinalIgnoreCase).ToArray();
+    if (allowedRoles.Length == 0) policy.RequireAssertion(_ => false);
+    else policy.RequireRole(allowedRoles);
+}
+
 builder.Services.AddAuthentication(options =>
 {
     options.DefaultScheme = auth.Mode.Equals("EntraId", StringComparison.OrdinalIgnoreCase) ? JwtBearerDefaults.AuthenticationScheme : "Dev";
@@ -115,14 +134,13 @@ if (auth.Mode.Equals("EntraId", StringComparison.OrdinalIgnoreCase))
 
 builder.Services.AddAuthorization(options =>
 {
-    var roles = auth.ValidRoles.DefaultIfEmpty("Administrator").ToArray();
-    options.AddPolicy("AnyStaff", policy => policy.RequireRole(roles));
-    options.AddPolicy("CaseWrite", policy => policy.RequireRole("Agent", "Supervisor", "Administrator"));
-    options.AddPolicy("KbWrite", policy => policy.RequireRole("KnowledgeBaseEditor", "Administrator"));
-    options.AddPolicy("KbApprove", policy => policy.RequireRole("KnowledgeBaseApprover", "Administrator"));
-    options.AddPolicy("OpsWrite", policy => policy.RequireRole("Operations", "Administrator"));
-    options.AddPolicy("OpsRead", policy => policy.RequireRole("Operations", "Supervisor", "Administrator", "Auditor"));
-    options.AddPolicy("AdminOnly", policy => policy.RequireRole("Administrator"));
+    options.AddPolicy("AnyStaff", policy => AddConfiguredRolePolicy(policy, configuredRoles));
+    options.AddPolicy("CaseWrite", policy => AddConfiguredRolePolicy(policy, "Agent", "Supervisor", "Administrator"));
+    options.AddPolicy("KbWrite", policy => AddConfiguredRolePolicy(policy, "KnowledgeBaseEditor", "Administrator"));
+    options.AddPolicy("KbApprove", policy => AddConfiguredRolePolicy(policy, "KnowledgeBaseApprover", "Administrator"));
+    options.AddPolicy("OpsWrite", policy => AddConfiguredRolePolicy(policy, "Operations", "Administrator"));
+    options.AddPolicy("OpsRead", policy => AddConfiguredRolePolicy(policy, "Operations", "Supervisor", "Administrator", "Auditor"));
+    options.AddPolicy("AdminOnly", policy => AddConfiguredRolePolicy(policy, "Administrator"));
 });
 
 builder.Services.AddCors(options => options.AddPolicy("portal", policy => policy

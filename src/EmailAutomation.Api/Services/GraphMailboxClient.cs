@@ -260,7 +260,14 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
     public async Task<(string Id, DateTime ExpiresAt)> CreateSubscriptionAsync(CancellationToken ct)
     {
         var expires = DateTime.UtcNow.AddHours(Math.Min(_options.SubscriptionLifetimeHours, 72));
-        var resource = _options.SubscriptionResource ?? $"{MailboxPath(Mailbox)}/mailFolders/inbox/messages";
+        var inboxResource = $"{MailboxPath(Mailbox)}/mailFolders/inbox/messages";
+        var resource = string.IsNullOrWhiteSpace(_options.SubscriptionResource)
+            ? inboxResource
+            : _options.SubscriptionResource;
+        if (!Uri.UnescapeDataString(resource.TrimStart('/'))
+                .Equals(Uri.UnescapeDataString(inboxResource.TrimStart('/')), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("GRAPH_SUBSCRIPTION_RESOURCE_MUST_BE_MAILBOX_INBOX");
+
         var url = $"{Base}/subscriptions";
         using var request = await RequestAsync(HttpMethod.Post, url, ct);
         var payload = new
