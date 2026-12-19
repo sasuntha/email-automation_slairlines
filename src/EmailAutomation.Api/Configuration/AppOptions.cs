@@ -13,6 +13,8 @@ public class GraphOptions
     public string BaseUrl { get; set; } = "https://graph.microsoft.com/v1.0";
     public string? SubscriptionResource { get; set; }
     public int SubscriptionLifetimeHours { get; set; } = 60;
+    /// <summary>Outlook mailbox that receives operational alerts and the daily digest. Empty disables mailed alerts.</summary>
+    public string AlertEmail { get; set; } = "";
 }
 
 public class AiOptions
@@ -67,6 +69,10 @@ public class AutomationOptions
     public int LeaseMinutes { get; set; } = 10;
     public string DefaultMode { get; set; } = "Shadow";
     public string PolicyVersion { get; set; } = "v1";
+    /// <summary>Minimum number of meaningful (non-stopword, 3+ letter) words a query needs for FAQ matching.</summary>
+    public int MinQueryWords { get; set; } = 2;
+    /// <summary>How long a reply may sit in DraftCreated/Sending before the sweep fails and escalates it.</summary>
+    public int ReplyStuckMinutes { get; set; } = 15;
     /// <summary>
     /// Minimum cosine similarity for an embedding match. NOT CALIBRATED: cosine scores are not on the same scale as the
     /// keyword score in AutomationRules.MinMatchScore. Measure on labelled emails in Shadow mode before relying on it.
