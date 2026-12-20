@@ -48,6 +48,8 @@ for block in create_blocks:
     fks = []
     for m in fk_re.finditer(block.split("constraints: table =>")[1] if "constraints: table =>" in block else ""):
         fks.append((m.group("name"), m.group("col"), m.group("pt"), m.group("pc"), m.group("del") or "NoAction"))
+    if name == "ReferenceCounters":  # MailSafety migration assigns the calendar year explicitly
+        identity_cols.discard("Year")
     tables[name] = {"cols": cols, "pk": pks, "fks": fks, "identity": identity_cols}
 
 index_blocks = re.split(r"migrationBuilder\.CreateIndex\(", MIG)[1:]
@@ -102,7 +104,7 @@ TABLE_COMMENTS = {
     "WebhookSubscriptions": "Graph subscription lifecycle state; renew before expiry (design §8.7).",
 }
 
-lines = []
+lines = ["SET QUOTED_IDENTIFIER ON;", "SET ANSI_NULLS ON;", "GO"]
 w = lines.append
 w("/* ============================================================================")
 w("   SriLankan Airlines — AI Email Automation Platform")

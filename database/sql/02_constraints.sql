@@ -89,7 +89,7 @@ IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_OutgoingRep
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_OutgoingReplies_SendStatus')
     ALTER TABLE dbo.OutgoingReplies ADD CONSTRAINT [CK_OutgoingReplies_SendStatus]
-        CHECK ([SendStatus] IN ('Pending','DraftCreated','Sending','Sent','SendUnknown','Failed'));
+        CHECK ([SendStatus] IN ('Pending','DraftCreated','Sending','Sent','SendUnknown','Failed','Cancelled'));
 GO
 
 /* Escalations */
@@ -303,7 +303,7 @@ INSERT INTO @col_docs ([Table], [Column], [Doc]) VALUES
  ('Emails','Version', N'Processing fence target; every worker write must match the fence and worker id (design 14.4).'),
  ('Emails','RetentionUntil', N'Retention deadline override; the cleanup job redacts body content after this date (design 13.5).'),
  ('OutgoingReplies','IdempotencyKey', N'Unique send-intent key; a repeated key returns the original reply and never sends twice (design 8.5).'),
- ('OutgoingReplies','SendStatus', N'Pending, DraftCreated, Sending, Sent, SendUnknown, Failed; SendUnknown is resolved only by reconciliation or Operations (design 8.5).'),
+ ('OutgoingReplies','SendStatus', N'Pending, DraftCreated, Sending, Sent, SendUnknown, Failed, Cancelled; SendUnknown is resolved only by reconciliation or Operations (design 8.5).'),
  ('ReplyDecisions','ChecksJson', N'Structured record of every eligibility check behind the decision (design 7.15).'),
  ('FaqQuestions','ApprovedAnswer', N'Exactly the text an automatic reply sends; approved versions are immutable (design 7.8, 7.14).'),
  ('FaqQuestions','RequiredInformation', N'JSON array of facts the answer depends on; non-empty blocks automation (design 7.9).'),

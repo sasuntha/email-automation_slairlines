@@ -12,13 +12,23 @@ public class CaseService(AppDbContext db, ReferenceNumberGenerator references, H
     public async Task<CaseMatchResult> MatchOrCreateAsync(Email email, CancellationToken ct)
     {
         var sender = email.SenderAddress.Trim().ToLowerInvariant();
-        var text = $"{email.Subject}\n{email.BodyText}";
+        var text = $"{email.Subject}\n{HtmlText.Current(email)}";
+
+        if (string.IsNullOrWhiteSpace(sender))
+            return new CaseMatchResult(await CreateNewAsync(email, ct), "MissingSender", true, false, false);
 
         if (ReferenceNumber.TryParse(text, out var reference))
         {
             var byRef = await db.Cases.FirstOrDefaultAsync(c => c.ReferenceNo == reference, ct);
             if (byRef is not null)
             {
+                if (byRef.Status == CaseStatus.Closed && !string.IsNullOrWhiteSpace(email.ConversationId))
+                {
+                    var linked = await db.EmailThreads.Where(t => t.ConversationId == email.ConversationId &&
+                        t.Case.RelatedCaseId == byRef.Id).Select(t => t.Case).SingleOrDefaultAsync(ct);
+                    if (linked is not null && await IsAuthorisedParticipantAsync(linked.Id, sender, ct))
+                        return await AttachAsync(linked, email, "LinkedConversation", ct);
+                }
                 if (await IsAuthorisedParticipantAsync(byRef.Id, sender, ct))
                     return await AttachAsync(byRef, email, "ReferenceNumber", ct);
                 return new CaseMatchResult(await CreateProvisionalAsync(email, reference, "ParticipantMismatch", ct), "ParticipantMismatch", true, true, false);
@@ -40,7 +50,7 @@ public class CaseService(AppDbContext db, ReferenceNumberGenerator references, H
         var headerIds = new List<string>();
         if (!string.IsNullOrWhiteSpace(email.InReplyTo)) headerIds.Add(email.InReplyTo.Trim());
         if (!string.IsNullOrWhiteSpace(email.References))
-            headerIds.AddRange(email.References.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+            headerIds.AddRange(email.References.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
         if (headerIds.Count > 0)
         {
             var parent = await db.Emails.Include(e => e.Case)
@@ -58,7 +68,7 @@ public class CaseService(AppDbContext db, ReferenceNumberGenerator references, H
             reopenDays = days;
         var cutoff = DateTime.UtcNow.AddDays(-reopenDays);
         var similar = await db.Cases
-            .Include(c => c.Participants).Include(c => c.Emails)
+            .Include(c => c.Participants).Include(c => c.Emails).AsSplitQuery()
             .Where(c => c.Status != CaseStatus.Closed && (c.ResolvedAt == null || c.ResolvedAt > cutoff))
             .Where(c => c.Participants.Any(p => p.EmailAddress.ToLower() == sender && p.AuthorisationStatus == AuthorisationStatus.Authorised))
             .ToListAsync(ct);
@@ -75,11 +85,12 @@ public class CaseService(AppDbContext db, ReferenceNumberGenerator references, H
             p.EmailAddress.ToLower() == emailAddress.ToLower() &&
             p.AuthorisationStatus == AuthorisationStatus.Authorised, ct);
 
-    public async Task<Case> CreateNewAsync(Email email, CancellationToken ct)
+    public async Task<Case> CreateNewAsync(Email email, CancellationToken ct, long? relatedCaseId = null)
     {
         var reference = await references.NextAsync();
         var case_ = new Case
         {
+            RelatedCaseId = relatedCaseId,
             ReferenceNo = reference,
             PrimaryContactEmail = email.SenderAddress,
             Language = "en",
@@ -94,7 +105,7 @@ public class CaseService(AppDbContext db, ReferenceNumberGenerator references, H
         email.CaseId = case_.Id;
         await db.SaveChangesAsync(ct);
 
-        await EnsureThreadAsync(case_.Id, email.ConversationId, ct);
+        await EnsureThreadAsync(case_.Id, email.ConversationId, ct, relatedCaseId);
         await history.CaseAsync(case_.Id, email.Id, "CaseCreated", null, CaseStatus.New.ToString(),
             "System", null, "First message for the issue", email.CorrelationId, $"Reference {reference}", entityType: "Case", entityId: case_.Id);
         return case_;
@@ -171,10 +182,19 @@ public class CaseService(AppDbContext db, ReferenceNumberGenerator references, H
         return new CaseMatchResult(case_, method, false, false, false);
     }
 
-    private async Task EnsureThreadAsync(long caseId, string? conversationId, CancellationToken ct)
+    private async Task EnsureThreadAsync(long caseId, string? conversationId, CancellationToken ct, long? relatedCaseId = null)
     {
         if (string.IsNullOrWhiteSpace(conversationId)) return;
-        if (await db.EmailThreads.AnyAsync(t => t.ConversationId == conversationId, ct)) return;
+        var mapping = await db.EmailThreads.SingleOrDefaultAsync(t => t.ConversationId == conversationId, ct);
+        if (mapping is not null)
+        {
+            if (mapping.CaseId == relatedCaseId)
+            {
+                mapping.CaseId = caseId;
+                await db.SaveChangesAsync(ct);
+            }
+            return;
+        }
         db.EmailThreads.Add(new EmailThread { ConversationId = conversationId, CaseId = caseId });
         await db.SaveChangesAsync(ct);
     }

@@ -198,8 +198,7 @@ public class AiServiceLayer(AppDbContext db, IClassificationProvider provider, M
             .Concat(DefaultIntents.All()).Distinct().ToList();
         var systemPrompt = BuildSystemPrompt(categories, intents);
 
-        var (redacted, applied) = PiiRedaction.Redact(email.BodyText ?? "");
-        redacted = HtmlText.StripQuotedHistory(redacted);
+        var (redacted, applied) = PiiRedaction.Redact(HtmlText.Current(email));
         if (redacted.Length > _options.MaxInputCharacters) redacted = redacted[.._options.MaxInputCharacters];
         var threadContext = await BuildThreadContextAsync(email,
             Math.Max(0, _options.MaxInputCharacters - redacted.Length), ct);
@@ -279,10 +278,11 @@ public class AiServiceLayer(AppDbContext db, IClassificationProvider provider, M
             return ("", false);
 
         var inbound = await db.Emails.AsNoTracking()
-            .Where(e => e.CaseId == caseId && e.Id != email.Id && e.Direction == EmailDirection.In && e.BodyText != null)
+            .Where(e => e.CaseId == caseId && e.Id != email.Id && e.Direction == EmailDirection.In && e.BodyText != null &&
+                e.ProcessingStatus != EmailProcessingStatus.PendingHuman && e.ProcessingStatus != EmailProcessingStatus.ManuallyHandled)
             .OrderByDescending(e => e.ReceivedAt)
             .Take(5)
-            .Select(e => new { e.ReceivedAt, e.Subject, e.BodyText })
+            .Select(e => new { e.ReceivedAt, e.Subject, BodyText = e.UniqueText ?? e.BodyText })
             .ToListAsync(ct);
         var replies = await db.OutgoingReplies.AsNoTracking()
             .Where(r => r.CaseId == caseId && r.SendStatus == SendStatus.Sent)
@@ -343,14 +343,14 @@ public class AiServiceLayer(AppDbContext db, IClassificationProvider provider, M
                 var result = await provider.ClassifyAsync(systemPrompt, userContent, timeout.Token);
                 if (result.ErrorCode is null) return (result, AiOutcome.Success, null);
                 if (result.ErrorCode is "HTTP_400") return (result, AiOutcome.ProviderError, "BAD_REQUEST");
-                if (result.ErrorCode is "HTTP_401" or "HTTP_403") return (result, AiOutcome.ProviderError, result.ErrorCode);
+                if (result.ErrorCode is "HTTP_401" or "HTTP_403" or "HTTP_404") return (result, AiOutcome.ProviderError, result.ErrorCode);
                 last = new HttpRequestException(result.ErrorCode);
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or TimeoutException)
             {
                 last = ex;
             }
-            await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt + 1)), ct);
+            if (attempt < 2) await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt + 1)), ct);
         }
         return (null, AiOutcome.ProviderError, last?.Message);
     }

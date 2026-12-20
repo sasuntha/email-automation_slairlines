@@ -12,7 +12,9 @@ namespace EmailAutomation.Services;
 public sealed record GraphMessage(
     string Id, string ConversationId, string? InternetMessageId, string? InReplyTo, string? References,
     string FromAddress, string? FromName, string Recipients, string Subject, string BodyHtml,
-    DateTime ReceivedDateTime, bool HasAttachments, DateTime? SentDateTime = null);
+    DateTime ReceivedDateTime, bool HasAttachments, DateTime? SentDateTime = null,
+    string? UniqueHtml = null, string? AutoSubmitted = null, string? Precedence = null,
+    string? ListId = null, string? AutoResponseSuppress = null);
 
 public sealed record GraphDeltaPage(List<GraphMessage> Messages, string? NextLink, string? DeltaLink);
 
@@ -24,6 +26,8 @@ public sealed class GraphNotConfiguredException : Exception
 public interface IGraphMailboxClient
 {
     bool IsConfigured { get; }
+    Task SendDigestAsync(string text, CancellationToken ct);
+    Task<string> InboxIdAsync(CancellationToken ct);
     Task<string?> GetParentFolderIdAsync(string graphMessageId, CancellationToken ct);
     Task<GraphMessage> GetMessageAsync(string graphMessageId, CancellationToken ct);
     Task<string> CreateReplyDraftAsync(string graphMessageId, string subject, string htmlBody, string[]? to, string[]? cc, string[]? bcc, CancellationToken ct);
@@ -49,6 +53,7 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
 
     public bool IsConfigured => !string.IsNullOrWhiteSpace(_options.TenantId) &&
                                 !string.IsNullOrWhiteSpace(_options.ClientId) &&
+                                !string.IsNullOrWhiteSpace(_options.ClientSecret) &&
                                 !string.IsNullOrWhiteSpace(_options.Mailbox);
 
     private string Base => _options.BaseUrl.TrimEnd('/');
@@ -81,6 +86,20 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
 
     private static string MailboxPath(string mailbox) => $"/users/{mailbox}";
 
+    private string? inboxId;
+
+    public async Task<string> InboxIdAsync(CancellationToken ct)
+    {
+        if (inboxId is not null) return inboxId;
+        using var request = await RequestAsync(HttpMethod.Get, $"{Base}{MailboxPath(Mailbox)}/mailFolders/inbox?$select=id", ct);
+        using var response = await http.SendAsync(request, ct);
+        response.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        var id = doc.RootElement.GetProperty("id").GetString();
+        if (string.IsNullOrWhiteSpace(id)) throw new InvalidOperationException("INBOX_ID_UNKNOWN");
+        return inboxId = id;
+    }
+
     public async Task<string?> GetParentFolderIdAsync(string graphMessageId, CancellationToken ct)
     {
         var url = $"{Base}{MailboxPath(Mailbox)}/messages/{Uri.EscapeDataString(graphMessageId)}?$select=parentFolderId";
@@ -94,8 +113,8 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
 
     public async Task<GraphMessage> GetMessageAsync(string graphMessageId, CancellationToken ct)
     {
-        var url = $"{Base}{MailboxPath(Mailbox)}/messages/{Uri.EscapeDataString(graphMessageId)}" +
-                  "?$select=id,conversationId,internetMessageId,inReplyTo,references,from,toRecipients,ccRecipients,bccRecipients,subject,body,receivedDateTime,hasAttachments";
+        var url = $"{Base}{MailboxPath(Mailbox)}/mailFolders/inbox/messages/{Uri.EscapeDataString(graphMessageId)}" +
+                  "?$select=id,uniqueBody,internetMessageHeaders,conversationId,internetMessageId,from,toRecipients,ccRecipients,bccRecipients,subject,body,receivedDateTime,hasAttachments";
         using var request = await RequestAsync(HttpMethod.Get, url, ct);
         using var response = await http.SendAsync(request, ct);
         var body = await response.Content.ReadAsStringAsync(ct);
@@ -106,7 +125,7 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
 
     public async Task<string> CreateReplyDraftAsync(string graphMessageId, string subject, string htmlBody, string[]? to, string[]? cc, string[]? bcc, CancellationToken ct)
     {
-        var url = $"{Base}{MailboxPath(Mailbox)}/messages/{Uri.EscapeDataString(graphMessageId)}/createReply";
+        var url = $"{Base}{MailboxPath(Mailbox)}/mailFolders/inbox/messages/{Uri.EscapeDataString(graphMessageId)}/createReply";
         using var request = await RequestAsync(HttpMethod.Post, url, ct);
         request.Content = new StringContent("{}", Encoding.UTF8, "application/json");
         using var response = await http.SendAsync(request, ct);
@@ -172,7 +191,7 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
         {
             var message = Map(element);
             if (message.Subject.Contains(subjectContains, StringComparison.OrdinalIgnoreCase) &&
-                message.Recipients.Contains(recipient, StringComparison.OrdinalIgnoreCase))
+                CaseService.SplitAddresses(message.Recipients).Contains(recipient, StringComparer.OrdinalIgnoreCase))
                 return message;
         }
         return null;
@@ -180,7 +199,7 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
 
     public async Task MoveAsync(string graphMessageId, string destinationFolderId, CancellationToken ct)
     {
-        var url = $"{Base}{MailboxPath(Mailbox)}/messages/{Uri.EscapeDataString(graphMessageId)}/move";
+        var url = $"{Base}{MailboxPath(Mailbox)}/mailFolders/inbox/messages/{Uri.EscapeDataString(graphMessageId)}/move";
         using var request = await RequestAsync(HttpMethod.Post, url, ct);
         request.Content = new StringContent(JsonSerializer.Serialize(new { destinationId = destinationFolderId }), Encoding.UTF8, "application/json");
         using var response = await http.SendAsync(request, ct);
@@ -222,17 +241,22 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
     public async Task<GraphDeltaPage> DeltaAsync(string? deltaLink, CancellationToken ct)
     {
         var url = string.IsNullOrWhiteSpace(deltaLink)
-            ? $"{Base}{MailboxPath(Mailbox)}/mailFolders/inbox/messages/delta?$select=id,conversationId,internetMessageId,inReplyTo,references,from,toRecipients,ccRecipients,bccRecipients,subject,body,receivedDateTime,hasAttachments&$top=50"
+            ? $"{Base}{MailboxPath(Mailbox)}/mailFolders/inbox/messages/delta?$select=id,receivedDateTime&$top=50"
             : deltaLink;
         using var request = await RequestAsync(HttpMethod.Get, url, ct);
         using var response = await http.SendAsync(request, ct);
         var body = await response.Content.ReadAsStringAsync(ct);
-        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"Graph delta failed ({(int)response.StatusCode}): {body}");
+        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"Graph delta failed ({(int)response.StatusCode}): {body}", null, response.StatusCode);
         var root = JsonDocument.Parse(body).RootElement;
+        return ParsePage(root);
+    }
+
+    internal static GraphDeltaPage ParsePage(JsonElement root)
+    {
         var messages = new List<GraphMessage>();
         if (root.TryGetProperty("value", out var value))
             foreach (var element in value.EnumerateArray())
-                if (element.TryGetProperty("id", out _)) messages.Add(Map(element));
+                if (!element.TryGetProperty("@removed", out _) && element.TryGetProperty("id", out _)) messages.Add(Map(element));
         string? next = root.TryGetProperty("@odata.nextLink", out var n) ? n.GetString() : null;
         string? delta = root.TryGetProperty("@odata.deltaLink", out var d) ? d.GetString() : null;
         return new GraphDeltaPage(messages, next, delta);
@@ -242,19 +266,14 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
     {
         var sentSince = Uri.EscapeDataString(since.ToUniversalTime().ToString("O"));
         var url = string.IsNullOrWhiteSpace(nextLink)
-            ? $"{Base}{MailboxPath(Mailbox)}/mailFolders/sentitems/messages?$filter=sentDateTime%20ge%20{sentSince}&$orderby=sentDateTime%20asc&$select=id,conversationId,internetMessageId,inReplyTo,references,from,toRecipients,ccRecipients,bccRecipients,subject,body,receivedDateTime,sentDateTime,hasAttachments&$top=50"
+            ? $"{Base}{MailboxPath(Mailbox)}/mailFolders/sentitems/messages?$filter=sentDateTime%20ge%20{sentSince}&$orderby=sentDateTime%20asc&$select=id,conversationId,internetMessageId,from,toRecipients,ccRecipients,bccRecipients,subject,body,receivedDateTime,sentDateTime,hasAttachments&$top=50"
             : nextLink;
         using var request = await RequestAsync(HttpMethod.Get, url, ct);
         using var response = await http.SendAsync(request, ct);
         var body = await response.Content.ReadAsStringAsync(ct);
         if (!response.IsSuccessStatusCode) throw new HttpRequestException($"Graph Sent Items query failed ({(int)response.StatusCode}): {body}");
         var root = JsonDocument.Parse(body).RootElement;
-        var messages = new List<GraphMessage>();
-        if (root.TryGetProperty("value", out var value))
-            foreach (var element in value.EnumerateArray())
-                if (element.TryGetProperty("id", out _)) messages.Add(Map(element));
-        var next = root.TryGetProperty("@odata.nextLink", out var n) ? n.GetString() : null;
-        return new GraphDeltaPage(messages, next, null);
+        return ParsePage(root);
     }
 
     public async Task<(string Id, DateTime ExpiresAt)> CreateSubscriptionAsync(CancellationToken ct)
@@ -272,7 +291,7 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
         using var request = await RequestAsync(HttpMethod.Post, url, ct);
         var payload = new
         {
-            changeType = "created,updated",
+            changeType = "created",
             notificationUrl = _options.NotificationUrl,
             resource,
             lifecycleNotificationUrl = _options.NotificationUrl,
@@ -301,7 +320,24 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
         }
     }
 
-    private static GraphMessage Map(JsonElement e)
+    public async Task SendDigestAsync(string text, CancellationToken ct)
+    {
+        using var request = await RequestAsync(HttpMethod.Post, $"{Base}{MailboxPath(Mailbox)}/sendMail", ct);
+        request.Content = System.Net.Http.Json.JsonContent.Create(new
+        {
+            message = new
+            {
+                subject = "Email automation operations report",
+                body = new { contentType = "Text", content = text },
+                toRecipients = new[] { new { emailAddress = new { address = _options.AdminAddress } } }
+            },
+            saveToSentItems = false
+        });
+        using var response = await http.SendAsync(request, ct);
+        response.EnsureSuccessStatusCode();
+    }
+
+    internal static GraphMessage Map(JsonElement e)
     {
         string Address(JsonElement element, string property)
         {
@@ -314,28 +350,41 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
             }
             return string.Join("; ", parts);
         }
-        var from = e.GetProperty("from").GetProperty("emailAddress");
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (e.TryGetProperty("internetMessageHeaders", out var values) && values.ValueKind == JsonValueKind.Array)
+            foreach (var header in values.EnumerateArray())
+                if (header.TryGetProperty("name", out var key) && header.TryGetProperty("value", out var value))
+                    headers.TryAdd(key.GetString() ?? "", value.GetString()?.Trim() ?? "");
+
+        string? Sender(string property) =>
+            e.TryGetProperty("from", out var from) && from.ValueKind == JsonValueKind.Object &&
+            from.TryGetProperty("emailAddress", out var address) && address.ValueKind == JsonValueKind.Object &&
+            address.TryGetProperty(property, out var field) ? field.GetString() : null;
         return new GraphMessage(
             e.GetProperty("id").GetString() ?? "",
             e.TryGetProperty("conversationId", out var c) ? c.GetString() ?? "" : "",
             e.TryGetProperty("internetMessageId", out var im) ? im.GetString() : null,
-            e.TryGetProperty("inReplyTo", out var ir) ? ir.GetString() : null,
-            e.TryGetProperty("references", out var rf) ? rf.GetString() : null,
-            from.GetProperty("address").GetString() ?? "",
-            from.TryGetProperty("name", out var name) ? name.GetString() : null,
+            headers.GetValueOrDefault("In-Reply-To"), headers.GetValueOrDefault("References"),
+            Sender("address") ?? "", Sender("name"),
             Address(e, "toRecipients") + (e.TryGetProperty("ccRecipients", out var cc) && cc.GetArrayLength() > 0 ? "; " + Address(e, "ccRecipients") : "")
                 + (e.TryGetProperty("bccRecipients", out var bcc) && bcc.GetArrayLength() > 0 ? "; " + Address(e, "bccRecipients") : ""),
             e.TryGetProperty("subject", out var s) ? s.GetString() ?? "" : "",
-            e.TryGetProperty("body", out var b) ? b.GetProperty("content").GetString() ?? "" : "",
-            DateTime.TryParse(e.TryGetProperty("receivedDateTime", out var r) ? r.GetString() : null, out var received) ? received.ToUniversalTime() : DateTime.UtcNow,
+            e.TryGetProperty("body", out var b) && b.ValueKind == JsonValueKind.Object && b.TryGetProperty("content", out var bodyText) ? bodyText.GetString() ?? "" : "",
+            DateTime.TryParse(e.TryGetProperty("receivedDateTime", out var r) ? r.GetString() : null, out var received) ? received.ToUniversalTime() : DateTime.MinValue,
             e.TryGetProperty("hasAttachments", out var ha) && ha.GetBoolean(),
-            DateTime.TryParse(e.TryGetProperty("sentDateTime", out var sent) ? sent.GetString() : null, out var sentAt) ? sentAt.ToUniversalTime() : null);
+            DateTime.TryParse(e.TryGetProperty("sentDateTime", out var sent) ? sent.GetString() : null, out var sentAt) ? sentAt.ToUniversalTime() : null,
+            e.TryGetProperty("uniqueBody", out var unique) && unique.ValueKind == JsonValueKind.Object &&
+                unique.TryGetProperty("content", out var content) ? content.GetString() : null,
+            headers.GetValueOrDefault("Auto-Submitted"), headers.GetValueOrDefault("Precedence"),
+            headers.GetValueOrDefault("List-Id"), headers.GetValueOrDefault("X-Auto-Response-Suppress"));
     }
 }
 
 public class NullGraphMailboxClient : IGraphMailboxClient
 {
     public bool IsConfigured => false;
+    public Task SendDigestAsync(string text, CancellationToken ct) => throw new GraphNotConfiguredException();
+    public Task<string> InboxIdAsync(CancellationToken ct) => throw new GraphNotConfiguredException();
     public Task<string?> GetParentFolderIdAsync(string graphMessageId, CancellationToken ct) => throw new GraphNotConfiguredException();
     public Task<GraphMessage> GetMessageAsync(string graphMessageId, CancellationToken ct) => throw new GraphNotConfiguredException();
     public Task<string> CreateReplyDraftAsync(string graphMessageId, string subject, string htmlBody, string[]? to, string[]? cc, string[]? bcc, CancellationToken ct) => throw new GraphNotConfiguredException();

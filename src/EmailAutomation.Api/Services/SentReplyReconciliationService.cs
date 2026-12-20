@@ -55,14 +55,17 @@ public class SentReplyReconciliationService(
             !message.FromAddress.Equals(graphOptions.Value.Mailbox, StringComparison.OrdinalIgnoreCase))
             return false;
 
-        if (await db.OutgoingReplies.AnyAsync(r => r.GraphSentMessageId == message.Id, ct))
+        if (await db.OutgoingReplies.AnyAsync(r => r.GraphSentMessageId == message.Id || r.DraftMessageId == message.Id, ct))
             return false;
 
+        var mapped = await db.EmailThreads.Where(t => t.ConversationId == message.ConversationId)
+            .Select(t => (long?)t.CaseId).SingleOrDefaultAsync(ct);
         var candidates = await db.Cases
+            .Where(c => mapped == null || c.Id == mapped)
             .Include(c => c.Emails)
             .Include(c => c.Participants)
             .Include(c => c.Escalations)
-            .Include(c => c.Assignments)
+            .Include(c => c.Assignments).AsSplitQuery()
             .Where(c => c.Status == CaseStatus.PendingHuman || c.Status == CaseStatus.InProgress)
             .Where(c => c.Emails.Any(e => e.Direction == EmailDirection.In && e.ConversationId == message.ConversationId))
             .Where(c => c.Escalations.Any(e => e.Status != EscalationStatus.Resolved))
@@ -91,6 +94,9 @@ public class SentReplyReconciliationService(
         };
         db.OutgoingReplies.Add(reply);
 
+        foreach (var item in case_.Emails.Where(e => e.ProcessingStatus == EmailProcessingStatus.PendingHuman &&
+                     e.ConversationId == message.ConversationId && e.ReceivedAt <= sentAt))
+            item.ProcessingStatus = EmailProcessingStatus.ManuallyHandled;
         var previousStatus = case_.Status;
         case_.Status = CaseStatus.AwaitingCustomer;
         foreach (var escalation in case_.Escalations.Where(e => e.Status != EscalationStatus.Resolved))

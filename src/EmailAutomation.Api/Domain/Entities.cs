@@ -155,6 +155,13 @@ public class Email : VersionedEntity
     [MaxLength(500)] public string Subject { get; set; } = "";
     [MaxLength(1000)] public string? BodyReference { get; set; }
     public string? BodyText { get; set; }
+    public string? UniqueText { get; set; }
+    public string? AutoSubmitted { get; set; }
+    public string? Precedence { get; set; }
+    public string? ListId { get; set; }
+    public string? AutoResponseSuppress { get; set; }
+    public bool ObservationOnly { get; set; }
+    public DateTime? FolderCheckedAt { get; set; }
     public DateTime ReceivedAt { get; set; } = DateTime.UtcNow;
     public EmailProcessingStatus ProcessingStatus { get; set; } = EmailProcessingStatus.Received;
     public DateTime? ProcessingLeaseExpiresAt { get; set; }
@@ -300,6 +307,8 @@ public class OutgoingReply : VersionedEntity
     public int? TemplateVersion { get; set; }
     [MaxLength(200)] public string? DraftMessageId { get; set; }
     [MaxLength(200)] public string? GraphSentMessageId { get; set; }
+    public long? FaqQuestionId { get; set; }
+    public DateTime? SendStartedAt { get; set; }
     public SendStatus SendStatus { get; set; } = SendStatus.Pending;
     public int Attempts { get; set; }
     [MaxLength(1000)] public string? ErrorMessage { get; set; }

@@ -63,7 +63,7 @@ import { Api, Toast } from '../core/api';
               <input class="input" type="number" step="0.01" min="0" max="1" [(ngModel)]="r.MinMatchScore" style="max-width:110px" />
             </td></ng-container>
             <ng-container matColumnDef="mode"><th mat-header-cell *matHeaderCellDef>Rule mode</th><td mat-cell *matCellDef="let r">
-              <select class="select" [(ngModel)]="r.Mode"><option value="Shadow">Shadow</option><option value="HumanApprovedDrafts">Draft approval</option><option value="Automatic">Automatic</option></select>
+              <select class="select" [(ngModel)]="r.Mode"><option value="Shadow">Shadow</option><option value="HumanApprovedDrafts">Human review</option><option value="Automatic">Automatic</option></select>
             </td></ng-container>
             <tr mat-header-row *matHeaderRowDef="displayed"></tr>
             <tr mat-row *matRowDef="let row; columns: displayed"></tr>
@@ -116,8 +116,8 @@ export class Automation implements OnInit {
   categories: any[] = [];
   readonly displayed = ['category', 'language', 'enabled', 'conf', 'match', 'mode'];
   readonly modes = [
-    { value: 'Shadow', label: 'Shadow mode', description: 'Classify and record recommendations. No customer email is sent automatically. Use this to measure accuracy on live mail.' },
-    { value: 'HumanApprovedDrafts', label: 'Human-approved drafts', description: 'A draft is prepared for an agent to review and send. Nothing goes out without a person approving the text.' },
+    { value: 'Shadow', label: 'Shadow mode', description: 'Record recommendations without creating drafts, moving mail or sending messages. Review results before enabling automation.' },
+    { value: 'HumanApprovedDrafts', label: 'Human review', description: 'Route inquiries to humaninspect. Staff review and reply from Outlook.' },
     { value: 'Automatic', label: 'Automatic replies', description: 'Approved text is sent automatically when every policy check passes. Enable only for proven low-risk categories.' },
   ];
 

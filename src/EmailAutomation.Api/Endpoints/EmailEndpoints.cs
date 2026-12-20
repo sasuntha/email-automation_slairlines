@@ -54,11 +54,11 @@ public static class EmailEndpoints
                 {
                     e.Classification.Intent, e.Classification.Language, e.Classification.ConfidenceScore,
                     e.Classification.LanguageConfidence, Urgency = e.Classification.Urgency.ToString(),
-                    Category = e.Classification.Category!.Name, e.Classification.MultipleIntents,
+                    Category = e.Classification.Category?.Name, e.Classification.MultipleIntents,
                     e.Classification.SensitiveContent, e.Classification.RequestsTransaction, e.Classification.ModelName
                 },
                 decision is null ? null : new { Decision = decision.Decision.ToString(), decision.ReasonCode, decision.ChecksJson, decision.DecidedAt, decision.FaqId, decision.FaqVersion },
-                match is null ? null : new { match.FaqId, match.FaqVersion, match.MatchScore, match.MarginToNext, match.Accepted, match.FailedStep },
+                match is null ? null : new { match.FaqId, match.FaqVersion, match.MatchScore, match.MarginToNext, match.ScoringMethod, match.LexicalScore, match.ThresholdApplied, match.Accepted, match.FailedStep },
                 e.ProcessingAttempts.OrderByDescending(a => a.StartedAt).Select(a => (object)new { a.Stage, a.AttemptNumber, a.Outcome, a.ErrorCode, a.StartedAt, a.CompletedAt }).ToArray(),
                 replies.Select(r => (object)new { r.Id, Type = r.ReplyType.ToString(), Status = r.SendStatus.ToString(), r.Body, r.FaqId, r.FaqVersion, r.SentAt, r.ErrorMessage }).ToArray(),
                 e.ConversationId, e.InternetMessageId));
@@ -71,14 +71,17 @@ public static class EmailEndpoints
             if (email is null) return ApiError.Result("NOT_FOUND", "Email not found.", 404);
             if (email.ProcessingStatus is not (EmailProcessingStatus.Failed or EmailProcessingStatus.ManuallyHandled))
                 return ApiError.Result("INVALID_TRANSITION", "Only failed or manually handled emails can be replayed.", 409);
+            var previous = email.ProcessingStatus;
             email.ProcessingStatus = EmailProcessingStatus.Queued;
+            email.Attempts = 0;
+            email.LastError = null;
             email.ProcessingLeaseExpiresAt = null;
             email.ProcessingWorkerId = null;
             await db.SaveChangesAsync(ct);
             await outbox.EnqueueAsync("email-received", new { graphMessageId = email.GraphMessageId }, ct);
             var actor = user.Identity?.Name ?? "unknown";
             await audit.WriteAsync(actor, "EMAIL_REPLAYED", "Email", id, null, email.ProcessingStatus.ToString());
-            await history.CaseAsync(email.CaseId, id, "ReplayRequested", EmailProcessingStatus.Failed.ToString(),
+            await history.CaseAsync(email.CaseId, id, "ReplayRequested", previous.ToString(),
                 EmailProcessingStatus.Queued.ToString(), "User", actor, "Operations replay");
             return Results.Accepted(null, new { emailId = id, status = email.ProcessingStatus.ToString() });
         });

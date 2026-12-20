@@ -6,9 +6,19 @@ namespace EmailAutomation.Services;
 
 public class EscalationService(AppDbContext db, SettingsService settings, HistoryService history, AuditService audit, OutlookSyncService sync)
 {
-    public async Task<HumanEscalation> EscalateAsync(Email email, Case case_, string reasonCode, string reason,
+    public async Task EscalateAsync(Email email, Case case_, string reasonCode, string reason,
         Priority priority, string actorType = "System", string? actorId = null, CancellationToken ct = default)
     {
+        if (email.ObservationOnly || await settings.IsShadowAsync())
+        {
+            email.ObservationOnly = true;
+            email.ProcessingStatus = EmailProcessingStatus.Held;
+            email.ProcessingLeaseExpiresAt = null;
+            await db.SaveChangesAsync(ct);
+            await history.CaseAsync(case_.Id, email.Id, "ShadowReview", null, "Held", actorType, actorId,
+                reasonCode, email.CorrelationId, reason, entityType: "Email", entityId: email.Id);
+            return;
+        }
         var team = await ResolveTeamAsync(case_, priority, ct);
         var due = DateTime.UtcNow.AddMinutes(await settings.SlaMinutesAsync(priority));
 
@@ -19,9 +29,8 @@ public class EscalationService(AppDbContext db, SettingsService settings, Histor
             SlaDueAt = due, CreatedAt = DateTime.UtcNow
         };
         db.HumanEscalations.Add(escalation);
-
-        if (case_.Status is CaseStatus.New or CaseStatus.Answered or CaseStatus.Reopened or CaseStatus.InProgress or CaseStatus.AwaitingCustomer)
-            await SetCaseStatusAsync(case_, CaseStatus.PendingHuman, actorType, actorId, reason, ct);
+        // Stage both records before the first SaveChanges, including any case transition.
+        sync.StageFolderMove(email.Id, "HumanInspect");
 
         if (email.ProcessingStatus is not (EmailProcessingStatus.Ignored or EmailProcessingStatus.Failed or EmailProcessingStatus.Held or EmailProcessingStatus.ManuallyHandled))
         {
@@ -29,12 +38,12 @@ public class EscalationService(AppDbContext db, SettingsService settings, Histor
             email.ProcessingLeaseExpiresAt = null;
         }
 
+        if (case_.Status is CaseStatus.New or CaseStatus.Answered or CaseStatus.Reopened or CaseStatus.InProgress or CaseStatus.AwaitingCustomer)
+            await SetCaseStatusAsync(case_, CaseStatus.PendingHuman, actorType, actorId, reason, ct);
         await db.SaveChangesAsync(ct);
         await history.CaseAsync(case_.Id, email.Id, "Escalated", case_.Status.ToString(), CaseStatus.PendingHuman.ToString(),
             actorType, actorId, $"{reasonCode}: {reason}", email.CorrelationId,
             $"Team {team}; SLA due {due:u}; priority {priority}", entityType: "Escalation", entityId: escalation.Id);
-        await sync.EnqueueFolderMoveAsync(email.Id, "HumanInspect", ct);
-        return escalation;
     }
 
     public async Task<HumanEscalation> ClaimAsync(long escalationId, string agentId, CancellationToken ct)

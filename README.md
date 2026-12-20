@@ -18,7 +18,7 @@ ASP.NET Core webhook ──► transactional outbox ──► database-backed du
         │                                   circuit breaker, schema validation,
         │                                   token/cost log)
         │                                            │
-        └──── Angular staff portal ◄─────────────────┴── Microsoft Graph send
+        └──── Angular administrator portal ◄─────────────────┴── Microsoft Graph send
 ```
 
 ## Stack
@@ -39,15 +39,15 @@ ASP.NET Core webhook ──► transactional outbox ──► database-backed du
 
 - **Webhook ingestion** with `clientState` validation, validation-token handshake, HTTP 202 acknowledgement, and a single database-outage path (returns 500 so Graph retries).
 - **Delta reconciliation** of the inbox every five minutes, plus a Graph subscription create/renew worker.
-- **Safety pre-filter**: auto-submitted mail, bounces, system senders, the airline's own domain, suppression list, spam verdicts, empty bodies, attachment-only mail and oversized messages are never answered.
+- **Safety pre-filter** uses Graph headers and exact system addresses. The monitored address is ignored. Internal inquiries, unknown senders and messages flagged by Graph as having attachments require review. Inline images alone may not set that flag. No attachment scanner is installed.
 - **Case management**: `SLK-YYYY-NNNNNN` references from an atomic SQL counter, participants with authorisation status, thread matching by reference → conversation ID → In-Reply-To/References → sender+subject fallback, reopen/merge/split, linked cases, and case history.
 - **Two-stage AI decision**: structured classification (11 required fields, schema validation, one repair attempt) followed by deterministic FAQ matching with separate classification and match thresholds.
-- **Decision engine**: nine explicit checks, `ReplyDecisions` with a JSON check record, hard rules for urgent, transactional, sensitive, multi-intent, unsupported-language and attachment-dependent mail.
+- **Decision engine** records checks, scoring method and safety flags in `ReplyDecisions.ChecksJson`. Urgent and transactional signals override the classifier. Automatic replies require an approved FAQ matching the category, intent and language.
 - **Approved answers only**: the exact approved text plus a reference signature is sent. The model never composes customer-facing policy.
-- **Safe send**: `Pending → DraftCreated → Sending → Sent` with `SendUnknown` reconciliation (check draft, then search Sent Items) and one automatic reply per inbound email.
+- **Safe send** checks the current mode, pause flag, case, category rule and exact approved FAQ row before creating the draft and again before sending. Uncertain sends are checked against Sent Items by immutable ID. They are never automatically resent.
 - **Escalation**: routing rules by category/language/priority, SLA due times, claim/assign/reassign history, internal notes, SLA breach detection and priority raise. Escalated messages move to Outlook's `humaninspect` folder; replies sent from Outlook are reconciled into the case and move it to `AwaitingCustomer`.
 - **AI service layer**: concurrency cap, requests-per-minute limiter, per-call timeout, retry with backoff, circuit breaker, JSON validation, token/latency/cost logging.
-- **Staff portal**: dashboard, human review queue, cases and case detail with reply/notes/timeline/recipient authorisation, all emails, FAQ editor/approver, automation controls with global and per-category rules, reply-template settings, and operations (health, subscriptions, dead letters, sync failures, AI usage, settings).
+- **Administrator portal**: dashboard, human review queue, cases and case detail with reply/notes/timeline/recipient authorisation, all emails, FAQ editor/approver, automation controls with global and per-category rules, reply-template settings, and operations (health, subscriptions, dead letters, sync failures, AI usage, settings).
 - **Audit trail**: case history for lifecycle events, audit log for security and configuration changes.
 - **Tests**: unit tests cover classification, safety filtering, reference parsing, PII redaction, status transitions, reply subjects, Gemini providers, and Outlook reply matching.
 
@@ -122,7 +122,15 @@ curl -X POST http://127.0.0.1:5099/api/dev/inbound \
   -d '{"sender":"passenger@example.com","subject":"Baggage allowance","body":"How much luggage can I bring?","recipients":"reservations@srilankan.com"}'
 ```
 
-Watch it become a case, get classified, matched and escalated in the portal. With Graph configured, the same path is driven by webhook notifications and delta reconciliation.
+In Shadow mode, review the held email and its processing history in the portal. With Graph configured, the same path is driven by webhook notifications and delta reconciliation.
+
+## Outlook staff workflow
+
+Only the Administrator role can open the portal and access its data APIs. The Angular shell requests `/api/admin/session` before loading. Development headers are for local testing only. Production requires an authenticated host or sign-in integration that supplies an Entra bearer token to the API. Assign the role only to the designated administrator.
+
+Customer service staff work in the monitored Outlook mailbox. Read and reply from `humaninspect`. The portal has no customer send action, including for administrators. Save replies in the shared mailbox Sent Items for reconciliation. A later authorized follow-up on a case with a human reply continues to human review.
+
+Automation checks the parent folder ID before retrieving a body and at processing and sending boundaries. Only Inbox messages qualify. Body reads, draft creation and folder moves use Inbox-scoped Graph paths. The app may check folder metadata for a previously queued message. It skips content processing and pending moves once the message is outside Inbox. In Shadow mode there are no mailbox moves or automatic replies.
 
 ## Configuration reference
 
@@ -133,7 +141,8 @@ Watch it become a case, get classified, matched and escalated in the portal. Wit
 | `Graph__TenantId`, `Graph__ClientId`, `Graph__ClientSecret` | App registration credentials |
 | `Graph__Mailbox` | Monitored mailbox UPN |
 | `Graph__NotificationUrl` | Public HTTPS webhook URL |
-| `Graph__ClientState` | Shared notification secret |
+| `Graph__ClientState` | Unique shared notification secret. Replace the example value. |
+| `Graph__AdminAddress` | Separate Outlook recipient for aggregate digests and sync alerts. Leave blank to disable mail reports. |
 | `Ai__Provider` | `AzureOpenAI`, `OpenAI`, `Gemini` or `Rules` |
 | `Ai__ApiKey`, `Ai__Endpoint`, `Ai__Deployment`, `Ai__Model` | Provider settings |
 | `Ai__EmbeddingModel` | Embedding model for OpenAI or Gemini; set an Azure deployment name when using Azure OpenAI |
@@ -143,14 +152,14 @@ Watch it become a case, get classified, matched and escalated in the portal. Wit
 | `Storage__Root` | Encrypted object-storage root for original HTML bodies |
 | `Dev__AllowInbound` | Allow `/api/dev/inbound` even when Graph is configured |
 
-With Microsoft Graph configured, escalated messages are moved to the shared mailbox folder `humaninspect`. The default watcher and reconciliation scan the Inbox; before loading a message body, the processor checks its current Graph parent folder and skips anything in `humaninspect`, even if it is notified. Replies sent from that mailbox are checked in Sent Items every minute; matching replies close the escalation, unassign the case, and set it to `AwaitingCustomer`. Ensure agents send from the monitored mailbox and that sent messages are saved to its Sent Items folder.
+Outside Shadow mode, with Microsoft Graph configured, escalated messages are moved to the shared mailbox folder `humaninspect`. The default watcher and reconciliation scan the Inbox; before loading a message body, the processor checks its current Graph parent folder and skips anything in `humaninspect`, even if it is notified. Replies sent from that mailbox are checked in Sent Items every minute; matching replies close the escalation, unassign the case, and set it to `AwaitingCustomer`. Ensure agents send from the monitored mailbox and that sent messages are saved to its Sent Items folder.
 
 ## FAQ matching: keyword and embedding scoring
 
-Stage 2 scores the email against the approved FAQs of the classified category and language. Two methods exist; the one used is stored in `FaqMatches.ScoringMethod`.
+Stage 2 requires three distinct meaningful words in the current text and scores only approved FAQs of the classified category, intent and language. Two methods exist; the one used is stored in `FaqMatches.ScoringMethod`.
 
 - **Embedding** (when `Ai__ApiKey` is set and the provider is not `Rules`): the canonical question and every example of an approved FAQ version are embedded **once, when the version is approved** (approved versions are immutable). The incoming email is embedded after PII redaction, and each FAQ scores the best cosine similarity across its questions. Vectors are stored in `FaqEmbeddings` and compared in C#, which works on SQL Server 2019+ and SQLite.
-- **Keyword overlap** (fallback): the original scorer. It is used when no AI key is configured, when the embedding call fails, or when any eligible FAQ has no stored embeddings for the current model. Scores of the two methods are never mixed in one ranking.
+- **Lexical score** uses Jaccard similarity over distinct tokens. This score is for comparison only. Automatic mode sends the inquiry to a human when embeddings are unavailable or incomplete.
 
 For Gemini, set `Ai__Provider=Gemini`, `Ai__Endpoint=https://generativelanguage.googleapis.com/v1beta`, `Ai__Model` to an available Gemini generation model, and `Ai__EmbeddingModel=gemini-embedding-001`. Gemini uses its native `generateContent` and `batchEmbedContents` APIs; OpenAI and Azure OpenAI retain their existing request formats.
 
@@ -158,15 +167,28 @@ Each method has its own threshold, because cosine and keyword scores are on diff
 
 Existing approved FAQs need embeddings once: `POST /api/faqs/embeddings/backfill` (administrator). New approvals index themselves. If you change `Ai__EmbeddingModel`, run the backfill again; rows for the old model are ignored.
 
-Local SQLite databases are created with `EnsureCreated`, so delete `db/email-automation.db` to pick up the new table and columns. SQL Server is upgraded by the `AddFaqEmbeddings` migration (or `database/sql/09_faq_embeddings.sql` for DBA-managed schemas).
+Local SQLite databases use `EnsureCreated`. For an existing SQLite installation, keep the old file and point development at a fresh database file or migrate its columns manually. SQL Server uses `MailSafety`. See [upgrade instructions](database/sql/README.md).
 
 ## Operating modes
 
-1. **Shadow** — classify, match and record recommendations; never send. Use this to measure accuracy on live mail.
-2. **Human-approved drafts** — prepare a draft for an agent; a person approves the exact text before it is sent.
-3. **Automatic** — send approved text only when every policy check passes. Enable per category after measured precision on a labelled set.
+1. **Shadow** records proposed decisions and holds inquiries locally. It does not create Outlook folders, move messages, create drafts, send replies or send digests. Graph subscriptions, reading, AI calls and database writes still occur. Messages observed in Shadow remain ineligible for automatic sending after a mode change.
+2. **Human review** (`HumanApprovedDrafts`) routes inquiries to `humaninspect`. Staff compose and send replies in Outlook.
+3. **Automatic** requires global Automatic mode and an enabled Automatic rule for the category and language. The pause flag blocks new sends. A request already submitted to Graph cannot be recalled by pausing.
 
-The global **kill switch** pauses every not-yet-sent reply immediately, including replies already queued. The per-category switch takes effect for every pending decision.
+### Mailbox rollout and recovery
+
+- Upgrading an existing database preserves its automation mode. Verify that it is in Shadow before connecting a mailbox. The MailSafety migration changes processing metadata, reply tracking and reference counters. Existing FAQ questions, answers and embedding vectors do not need rebuilding when only the classifier model changes.
+- Optional live diagnostic for this refund dataset: set `$env:MAIL_TEST_GEMINI_FAQ="1"` and run `dotnet test --filter FullyQualifiedName~LiveFaqTests`. This uses Gemini quota and sends two synthetic questions plus category and intent names. It reads the SQL knowledge tables, writes temporary records to in-memory SQLite and never connects to Outlook. The expected outcomes depend on the configured Refunds rules and the two sample questions. Unset the variable after testing.
+
+
+- Use a dedicated test mailbox first. Configure the public HTTPS endpoint `/api/webhooks/microsoft-graph` and Entra credentials. Production requires separate `Auth__TenantId` and `Auth__Audience` values and `Auth__Mode=EntraId`.
+- The first configured inbox sync persists `graph.goLiveUtc` in `SystemSettings`. Earlier mail is skipped. The new `graph.inboxDeltaV2` cursor is stored between pages. Keep one mailbox per database and do not reset the boundary during recovery. Review existing queued work before upgrading.
+- The Graph client hydrates individual messages for `uniqueBody` and Internet headers. The original body remains available. Ambiguous stripped history and short queries cannot trigger automatic replies. Test with representative Outlook, Gmail, mobile, Sinhala and Tamil messages.
+- `/api/health` reports `outlookReady` from credentials, webhook configuration, subscription status and a recent successful delta run. It does not test sending permissions. A degraded status is expected for offline development.
+- Run [the Shadow review query](database/sql/shadow_review.sql). Compare predicted FAQ IDs to independently labelled messages, including cases requiring a human. Measure false automatic replies by language and intent. Tune embedding similarity and margin on a development sample, then verify on a separate sample before enabling a category.
+- A daily digest includes ignored counts by reason, open and urgent escalations, stalled replies and failed moves. After three consecutive delta failures a critical log is emitted and the next operations sweep attempts an earlier report if configured. Monitor logs separately because an Outlook outage can also prevent digest delivery.
+- A sweep checks pending-human mail in batches and requeues missing moves. After 15 minutes, abandoned drafts and unconfirmed sends are cancelled locally and escalated. Check **Sent Items and Drafts** before a manual response. A created Outlook draft may remain after cancellation. A cancelled send with uncertain delivery may already have reached the customer.
+- Replaying a failed message recomputes the FAQ match and decision while preserving audit history. A prior automatic reply record blocks a second automatic reply.
 
 ## Outgoing replies and case actions
 
@@ -219,9 +241,9 @@ Key constraints:
 - [ ] Confirm Graph custom-header support in a test mailbox; the send reconciler falls back to draft ID + Sent Items search.
 - [ ] Run with `ASPNETCORE_ENVIRONMENT=Production`; `appsettings.Production.json` selects Entra ID and the Administrator role only. Set `Auth__TenantId` and `Auth__Audience`; startup fails closed if production auth is misconfigured. Enforce MFA and conditional access.
 - [ ] Point `Storage__Root` at encrypted object storage and set retention/legal-hold rules.
-- [ ] Integrate the airline-approved attachment malware scanner; unscanned or suspicious attachments already block automation.
+- [ ] Keep attachment review manual until the airline-approved scanner is integrated.
 - [ ] Agree numeric go-live thresholds (incorrect auto-reply rate, precision per category/language, latency, burst, RPO/RTO) before the pilot.
-- [ ] Run shadow mode, then human-approved drafts, then automatic replies for low-risk categories only.
+- [ ] Run Shadow mode, then human review, then automatic replies for low-risk categories only.
 - [ ] Integrate Entra ID browser sign-in (MSAL) before staff rollout. Production builds omit the development role header and cannot call authenticated APIs until this is configured.
 
 ## Known limitations in this build

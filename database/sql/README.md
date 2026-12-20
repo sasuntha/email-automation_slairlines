@@ -16,6 +16,17 @@ Complete, idempotent DDL for the AI Email Automation platform, generated 1:1 fro
 | `07_ef_history.sql` | Optional — marks the EF migration as applied when DBAs deploy this schema instead of EF |
 | `08_optional.sql` | Commented optional hardening: RCSI, full-text, temporal tables, TDE, masking |
 | `09_faq_embeddings.sql` | Embedding FAQ matching: `FaqEmbeddings`, match-scoring columns and EF migration history; skip when EF Core manages migrations |
+| `10_mail_safety.sql` | Mail headers, observation flag, folder checks, FAQ row ID, sending timestamps, calendar year key, Cancelled status and EF migration history |
+| `shadow_review.sql` | Optional read-only review query for labelled evaluation |
+
+## Upgrading an existing installation
+
+Stop workers, back up the database and review outstanding replies first. Keep global automation in Shadow during the initial mailbox test. Verify that the deployment account can change tables, constraints and extended properties.
+
+- For EF-managed databases apply `20261220054044_MailSafety` through the normal migration process. If the optional reference procedure is installed, refresh it using `03_reference_number.sql`.
+- For DBA-managed databases already through `09`, run `10_mail_safety.sql` and refresh `03_reference_number.sql`. The upgrade preserves per-year counts while replacing an identity year with a calendar year. It updates the existing `SendStatus` description when present. Earlier installations must apply the preceding scripts first.
+- Fresh DBA deployments use `00_run_all.sql` in SQLCMD mode from this directory. `01_tables.sql` is the base schema. The generator does not replace the incremental scripts.
+- The SQL integration test uses Windows integrated authentication. In PowerShell set `$env:MAIL_TEST_SQL_INSTANCE` to a test instance, then run `dotnet test` from the repository root. The test creates and removes a uniquely named database. With the variable unset, the SQL test is skipped.
 
 ## Deployment paths
 

@@ -141,7 +141,11 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
 
         mb.Entity<SystemSetting>(e => e.HasKey(x => x.Key));
 
-        mb.Entity<ReferenceCounter>(e => e.HasKey(x => x.Year));
+        mb.Entity<ReferenceCounter>(e =>
+        {
+            e.HasKey(x => x.Year);
+            e.Property(x => x.Year).ValueGeneratedNever();
+        });
 
         mb.Entity<InboxMessage>(e =>
         {
@@ -163,12 +167,14 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
 
         if (isSqlServer)
         {
+            mb.Entity<OutgoingReply>().ToTable(t => t.HasCheckConstraint(
+                "CK_OutgoingReplies_SendStatus", "[SendStatus] IN ('Pending','DraftCreated','Sending','Sent','SendUnknown','Failed','Cancelled')"));
             mb.Entity<AiProcessingLog>().ToTable(t => t.HasCheckConstraint(
                 "CK_AiProcessingLogs_Operation", "[Operation] IN ('Classify','Draft','Embed')"));
-            mb.Entity<ReplyDecision>().HasCheckConstraint("CK_ReplyDecisions_ChecksJson", "ISJSON([ChecksJson]) = 1");
-            mb.Entity<OutboxMessage>().HasCheckConstraint("CK_OutboxMessages_Payload", "ISJSON([Payload]) = 1");
-            mb.Entity<FaqQuestion>().HasCheckConstraint("CK_FaqQuestions_Applicability", "[ApplicabilityConditions] IS NULL OR ISJSON([ApplicabilityConditions]) = 1");
-            mb.Entity<FaqQuestion>().HasCheckConstraint("CK_FaqQuestions_Required", "[RequiredInformation] IS NULL OR ISJSON([RequiredInformation]) = 1");
+            mb.Entity<ReplyDecision>().ToTable(t => t.HasCheckConstraint("CK_ReplyDecisions_ChecksJson", "ISJSON([ChecksJson]) = 1"));
+            mb.Entity<OutboxMessage>().ToTable(t => t.HasCheckConstraint("CK_OutboxMessages_Payload", "ISJSON([Payload]) = 1"));
+            mb.Entity<FaqQuestion>().ToTable(t => t.HasCheckConstraint("CK_FaqQuestions_Applicability", "[ApplicabilityConditions] IS NULL OR ISJSON([ApplicabilityConditions]) = 1"));
+            mb.Entity<FaqQuestion>().ToTable(t => t.HasCheckConstraint("CK_FaqQuestions_Required", "[RequiredInformation] IS NULL OR ISJSON([RequiredInformation]) = 1"));
         }
 
         mb.Entity<Case>().HasOne(c => c.Category).WithMany().HasForeignKey(c => c.CategoryId).OnDelete(DeleteBehavior.Restrict);

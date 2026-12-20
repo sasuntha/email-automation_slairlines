@@ -22,16 +22,31 @@ public class EmailProcessor(
     OutlookSyncService sync,
     HistoryService history,
     FileBodyStore bodies,
-    IOptions<AutomationOptions> options,
     IOptions<GraphOptions> graphOptions,
     ILogger<EmailProcessor> logger)
 {
     private static readonly Regex UrgentNet = new(@"(?i)\b(urgent|emergency|asap|immediately|tomorrow|today|within 24|within 48|within 72|medical|hospital|bereave|bereavement|death|legal action|lawyer|media|press|safety risk)\b", RegexOptions.Compiled);
-    private static readonly Regex TransactionNet = new(@"(?i)\b(refund|cancel my|change my booking|rebook|compensation)\b", RegexOptions.Compiled);
+    private static readonly Regex TransactionNet = new(@"(?i)\b(cancel|change my booking|rebook|compensation|reimburse me|money back)\b", RegexOptions.Compiled);
+    private static readonly Regex Refund = new(@"(?i)\brefund(s|ed|ing)?\b", RegexOptions.Compiled);
+    // Only unambiguously general information requests can pass the refund safety gate.
+    private static readonly Regex GeneralRefund = new(
+        @"(?i)^(?:what (?:is|are) (?:the |your )?refund (?:policy|rules|conditions|fees|charges|eligibility|processing time|time frame)|how long (?:does (?:a |the )?refund take|do refunds take)|how (?:can|do) i (?:apply for|request) a refund)[?.!]*$",
+        RegexOptions.Compiled);
     private static readonly Regex TravelDate = new(@"(?i)\b(travelling|traveling|flight|departure)\s+(on\s+)?(\d{1,2}[/-]\d{1,2})\b", RegexOptions.Compiled);
+
+    internal static (bool Urgent, bool Transactional) SafetySignals(Email email)
+    {
+        var current = $"{email.Subject}\n{HtmlText.Current(email)}";
+        var subject = Regex.Replace(email.Subject ?? "", @"(?i)^(?:(?:re|fw|fwd):\s*)+|\[ref:\s*[\w-]+\]", "").Trim();
+        var genericSubject = subject.Length == 0 || Regex.IsMatch(subject, @"(?i)^(?:refunds?(?: policy| information| question| time)?|question|enquiry|inquiry)$")
+            || GeneralRefund.IsMatch(subject);
+        var refundAction = Refund.IsMatch(current) && !(genericSubject && GeneralRefund.IsMatch(HtmlText.Current(email).Trim()));
+        return (UrgentNet.IsMatch(current) || TravelDate.IsMatch(current), TransactionNet.IsMatch(current) || refundAction);
+    }
 
     public async Task ProcessAsync(Email email, string workerId, CancellationToken ct)
     {
+        email.ObservationOnly |= await settings.IsShadowAsync();
         var attempt = new ProcessingAttempt
         {
             EmailId = email.Id, Stage = "Pipeline", AttemptNumber = email.Attempts + 1,
@@ -42,22 +57,24 @@ public class EmailProcessor(
 
         try
         {
-            if (await sync.IsInHumanInspectFolderAsync(email, ct))
+            if (await StopOutsideInboxAsync(email, attempt, ct)) return;
+
+            if (email.BodyText is null)
+                await HydrateAsync(email, ct);
+
+            if (!email.GraphMessageId.StartsWith("dev-", StringComparison.Ordinal) &&
+                DateTimeOffset.TryParse(await settings.GetAsync("graph.goLiveUtc"), out var live) &&
+                email.ReceivedAt < live.UtcDateTime)
             {
-                await SetEmailStatusAsync(email, EmailProcessingStatus.ManuallyHandled, ct);
-                email.IgnoreReason = "HUMAN_INSPECT_FOLDER";
+                email.ProcessingStatus = EmailProcessingStatus.Ignored;
+                email.IgnoreReason = "BEFORE_GO_LIVE";
                 email.ProcessingLeaseExpiresAt = null;
-                email.ProcessingWorkerId = null;
-                await db.SaveChangesAsync(ct);
-                await FinishAsync(attempt, "SkippedHumanInspect", null, ct);
+                await FinishAsync(attempt, "Historical", null, ct);
                 return;
             }
 
-            if (string.IsNullOrWhiteSpace(email.BodyText))
-                await HydrateAsync(email, ct);
-
             var suppressed = (await suppression.ActiveEntriesAsync(ct)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var safety = MessageSafety.Evaluate(email, DomainOf(graphOptions.Value.Mailbox), suppressed);
+            var safety = MessageSafety.Evaluate(email, graphOptions.Value.Mailbox, suppressed);
             if (safety.Ignore)
             {
                 if (safety.RequiresHumanReview)
@@ -78,7 +95,7 @@ public class EmailProcessor(
                 email.IgnoreReason = safety.Reason;
                 email.ProcessingLeaseExpiresAt = null;
                 await db.SaveChangesAsync(ct);
-                await sync.EnqueueFolderMoveAsync(email.Id, "Ignored", ct);
+                if (!email.ObservationOnly) await sync.EnqueueFolderMoveAsync(email.Id, "Ignored", ct);
                 await history.CaseAsync(email.CaseId, email.Id, "Ignored", EmailProcessingStatus.Processing.ToString(),
                     EmailProcessingStatus.Ignored.ToString(), "System", null, safety.Reason, email.CorrelationId,
                     $"Ignored by safety filter: {safety.Reason}", entityType: "Email", entityId: email.Id);
@@ -88,6 +105,23 @@ public class EmailProcessor(
 
             await EnsureCaseAsync(email, ct);
 
+            if (await StopOutsideInboxAsync(email, attempt, ct)) return;
+            var linkedCase = await db.Cases.FirstAsync(c => c.Id == email.CaseId, ct);
+            if (linkedCase.PossibleDuplicateOf != null)
+            {
+                await escalations.EscalateAsync(email, linkedCase, "VERIFY_PARTICIPANT",
+                    "Verify sender and case ownership before responding.", Priority.High, "System", null, ct);
+                await FinishAsync(attempt, "Review", null, ct);
+                return;
+            }
+
+            if (await CaseHumanInvolvement.ExistsAsync(db, linkedCase.Id, ct))
+            {
+                await escalations.EscalateAsync(email, linkedCase, "CASE_WITH_HUMAN",
+                    "Continue this conversation in Outlook.", linkedCase.Priority, "System", null, ct);
+                await FinishAsync(attempt, "Review", null, ct);
+                return;
+            }
             var classification = email.Classification;
             if (classification is null)
             {
@@ -97,7 +131,7 @@ public class EmailProcessor(
                     classification = FallbackClassification(email, aiResult.Error);
                     email.Classification = classification;
                     await db.SaveChangesAsync(ct);
-                    var fallbackPriority = PriorityFromText(email.BodyText, classification.Urgency);
+                    var fallbackPriority = classification.Urgency;
                     if (email.ProcessingStatus == EmailProcessingStatus.Processing)
                         await SetEmailStatusAsync(email, EmailProcessingStatus.Classified, ct);
                     var case_ = await db.Cases.FirstAsync(c => c.Id == email.CaseId, ct);
@@ -112,8 +146,7 @@ public class EmailProcessor(
             if (email.ProcessingStatus == EmailProcessingStatus.Processing)
                 await SetEmailStatusAsync(email, EmailProcessingStatus.Classified, ct);
 
-            var safetyUrgent = UrgentNet.IsMatch(email.BodyText ?? "") || TravelDate.IsMatch(email.BodyText ?? "");
-            var safetyTransactional = TransactionNet.IsMatch(email.BodyText ?? "");
+            var (safetyUrgent, safetyTransactional) = SafetySignals(email);
             var priority = safetyUrgent || classification.TravelWithinWindow || classification.Urgency == Priority.Urgent
                 ? Priority.Urgent
                 : classification.Urgency;
@@ -126,21 +159,20 @@ public class EmailProcessor(
                 await db.SaveChangesAsync(ct);
             }
 
-            var matchResult = await db.FaqMatches.Where(m => m.EmailId == email.Id).OrderByDescending(m => m.MatchedAt).FirstOrDefaultAsync(ct);
-            FaqMatchResult faqResult;
-            if (matchResult is not null)
+            // Preserve old audit records, but never reuse a prior verdict on retry or replay.
+            if (await StopOutsideInboxAsync(email, attempt, ct)) return;
+            var faqResult = await faq.MatchAsync(email, classification, ct);
+            if (await StopOutsideInboxAsync(email, attempt, ct)) return;
+            var decision = await decisionEngine.DecideAsync(email, classification, faqResult, ct, safetyUrgent, safetyTransactional);
+            if (email.ObservationOnly || await settings.IsShadowAsync())
             {
-                var faq = await db.FaqQuestions.FirstOrDefaultAsync(q => q.FaqId == matchResult.FaqId && q.Version == matchResult.FaqVersion, ct);
-                var rule = await db.AutomationRules.FirstOrDefaultAsync(r => r.CategoryId == classification.CategoryId && r.LanguageCode == classification.Language, ct);
-                faqResult = new FaqMatchResult(matchResult.Accepted, faq, rule, matchResult.MatchScore, matchResult.MarginToNext, matchResult.FailedStep, matchResult.ThresholdApplied);
+                email.ObservationOnly = true;
+                email.ProcessingStatus = EmailProcessingStatus.Held;
+                email.ProcessingLeaseExpiresAt = null;
+                email.ProcessingWorkerId = null;
+                await FinishAsync(attempt, "Shadow", null, ct);
+                return;
             }
-            else
-            {
-                faqResult = await faq.MatchAsync(email, classification, ct);
-            }
-
-            var decision = await db.ReplyDecisions.Where(d => d.EmailId == email.Id).OrderByDescending(d => d.DecidedAt).FirstOrDefaultAsync(ct);
-            decision ??= await decisionEngine.DecideAsync(email, classification, faqResult, ct);
 
             switch (decision.Decision)
             {
@@ -159,7 +191,7 @@ public class EmailProcessor(
                     }
                 case DecisionType.Ignore:
                     await SetEmailStatusAsync(email, EmailProcessingStatus.Ignored, ct);
-                    await sync.EnqueueFolderMoveAsync(email.Id, "Ignored", ct);
+                    if (!email.ObservationOnly) await sync.EnqueueFolderMoveAsync(email.Id, "Ignored", ct);
                     break;
                 default:
                     {
@@ -207,6 +239,17 @@ public class EmailProcessor(
         }
     }
 
+    private async Task<bool> StopOutsideInboxAsync(Email email, ProcessingAttempt attempt, CancellationToken ct)
+    {
+        if (!await sync.IsOutsideInboxAsync(email, ct)) return false;
+        email.ProcessingStatus = EmailProcessingStatus.ManuallyHandled;
+        email.IgnoreReason = "OUTSIDE_INBOX";
+        email.ProcessingLeaseExpiresAt = null;
+        email.ProcessingWorkerId = null;
+        await FinishAsync(attempt, "OutsideInbox", null, ct);
+        return true;
+    }
+
     private async Task HydrateAsync(Email email, CancellationToken ct)
     {
         if (!graph.IsConfigured) throw new GraphNotConfiguredException();
@@ -215,8 +258,13 @@ public class EmailProcessor(
         email.GraphMessageId = message.Id;
         email.ConversationId = string.IsNullOrWhiteSpace(email.ConversationId) ? message.ConversationId : email.ConversationId;
         email.InternetMessageId = message.InternetMessageId;
-        email.InReplyTo = message.InReplyTo;
-        email.References = message.References;
+        email.InReplyTo = message.InReplyTo is { Length: > 400 } ? null : message.InReplyTo;
+        email.References = message.References is { Length: > 2000 } refs ? refs[^2000..] : message.References;
+        email.AutoSubmitted = message.AutoSubmitted;
+        email.Precedence = message.Precedence;
+        email.ListId = message.ListId;
+        email.AutoResponseSuppress = message.AutoResponseSuppress;
+        email.UniqueText = message.UniqueHtml is null ? null : HtmlText.ToPlainText(message.UniqueHtml);
         email.SenderAddress = message.FromAddress;
         email.SenderName = message.FromName;
         email.Recipients = message.Recipients;
@@ -240,9 +288,7 @@ public class EmailProcessor(
         var match = await cases.MatchOrCreateAsync(email, ct);
         if (match.Case.Status != CaseStatus.Closed) return;
 
-        var linked = await cases.CreateNewAsync(email, ct);
-        linked.RelatedCaseId = match.Case.Id;
-        await db.SaveChangesAsync(ct);
+        var linked = await cases.CreateNewAsync(email, ct, match.Case.Id);
         await history.CaseAsync(linked.Id, email.Id, "CaseLinked", null, CaseStatus.New.ToString(),
             "System", null, $"Previous case {match.Case.ReferenceNo} is closed", email.CorrelationId,
             $"Linked to {match.Case.ReferenceNo}", entityType: "Case", entityId: linked.Id);
@@ -250,7 +296,7 @@ public class EmailProcessor(
 
     private static EmailClassification FallbackClassification(Email email, string? error)
     {
-        var urgent = UrgentNet.IsMatch(email.BodyText ?? "");
+        var urgent = SafetySignals(email).Urgent;
         return new EmailClassification
         {
             EmailId = email.Id, Intent = "Unknown", Language = "en",
@@ -297,9 +343,5 @@ public class EmailProcessor(
         _ => match.FailedStep is null ? reason : $"{reason}: {match.FailedStep}"
     };
 
-    private static Priority PriorityFromText(string? text, Priority fallback) =>
-        UrgentNet.IsMatch(text ?? "") ? Priority.Urgent : fallback;
 
-    private static string DomainOf(string mailbox) =>
-        mailbox.Contains('@') ? mailbox[(mailbox.IndexOf('@') + 1)..].ToLowerInvariant() : "";
 }

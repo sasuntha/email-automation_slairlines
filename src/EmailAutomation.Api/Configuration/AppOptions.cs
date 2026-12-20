@@ -7,6 +7,7 @@ public class GraphOptions
     public string ClientId { get; set; } = "";
     public string ClientSecret { get; set; } = "";
     public string Mailbox { get; set; } = "";
+    public string AdminAddress { get; set; } = "";
     public string NotificationUrl { get; set; } = "";
     public string ClientState { get; set; } = "";
     public string Scopes { get; set; } = "https://graph.microsoft.com/.default";
@@ -53,7 +54,7 @@ public class AuthOptions
     public string TenantId { get; set; } = "";
     public string Audience { get; set; } = "";
     public string Issuer { get; set; } = "";
-    public string[] ValidRoles { get; set; } = { "Administrator", "KnowledgeBaseEditor", "KnowledgeBaseApprover", "Agent", "Supervisor", "Operations", "Auditor" };
+    public string[] ValidRoles { get; set; } = { "Administrator" };
 }
 
 public class AutomationOptions

@@ -1,3 +1,6 @@
+SET QUOTED_IDENTIFIER ON;
+SET ANSI_NULLS ON;
+GO
 /* ============================================================================
    SriLankan Airlines — AI Email Automation Platform
    01_tables.sql — tables, keys, foreign keys, indexes (EF Core parity)
@@ -175,7 +178,7 @@ GO
 IF OBJECT_ID(N'dbo.ReferenceCounters', N'U') IS NULL
 BEGIN
     CREATE TABLE dbo.ReferenceCounters (
-    [Year] int NOT NULL IDENTITY(1,1),
+    [Year] int NOT NULL,
     [LastValue] bigint NOT NULL,
     [Version] bigint NOT NULL,
     CONSTRAINT [PK_ReferenceCounters] PRIMARY KEY CLUSTERED ([Year])

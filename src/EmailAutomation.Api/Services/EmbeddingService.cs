@@ -184,7 +184,7 @@ public class EmbeddingService(AppDbContext db, IEmbeddingProvider provider, IOpt
 
     public async Task<float[]?> EmbedEmailAsync(Email email, CancellationToken ct)
     {
-        var body = HtmlText.StripQuotedHistory(HtmlText.ToPlainText(email.BodyText));
+        var body = HtmlText.Current(email);
         var (redacted, applied) = PiiRedaction.Redact($"{email.Subject}\n{body}");
         if (redacted.Length > Options.MaxInputCharacters) redacted = redacted[..Options.MaxInputCharacters];
         if (string.IsNullOrWhiteSpace(redacted)) return null;
@@ -286,7 +286,7 @@ public class EmbeddingService(AppDbContext db, IEmbeddingProvider provider, IOpt
 
         if (outcome != AiOutcome.Success || result?.Vectors is null)
         {
-            logger.LogWarning("Embedding request failed ({Error}); keyword matching will be used instead", error);
+            logger.LogWarning("Embedding request failed ({Error}); automatic reply is unavailable", error);
             return null;
         }
         return result.Vectors;

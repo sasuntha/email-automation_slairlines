@@ -22,7 +22,7 @@ BEGIN
     BEGIN TRANSACTION;
 
     IF NOT EXISTS (SELECT 1 FROM dbo.ReferenceCounters WITH (UPDLOCK, HOLDLOCK) WHERE [Year] = @Year)
-        INSERT INTO dbo.ReferenceCounters ([Year], [LastValue]) VALUES (@Year, 0);
+        INSERT INTO dbo.ReferenceCounters ([Year], [LastValue], [Version]) VALUES (@Year, 0, 0);
 
     UPDATE dbo.ReferenceCounters
        SET [LastValue] = [LastValue] + 1

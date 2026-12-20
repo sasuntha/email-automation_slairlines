@@ -75,7 +75,9 @@ public class SafetyFilterTests
     [Fact]
     public void IgnoresAutoSubmittedMail()
     {
-        var result = MessageSafety.Evaluate(New("a@b.com", "Hi", "Auto-Submitted: auto-replied\nThanks"), "", new HashSet<string>());
+        var email = New("a@b.com", "Hi", "Thanks");
+        email.AutoSubmitted = "auto-replied";
+        var result = MessageSafety.Evaluate(email, "", new HashSet<string>());
         Assert.True(result.Ignore);
         Assert.Equal("AUTO_GENERATED", result.Reason);
     }

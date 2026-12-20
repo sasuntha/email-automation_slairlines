@@ -1,3 +1,6 @@
+SET QUOTED_IDENTIFIER ON;
+SET ANSI_NULLS ON;
+GO
 /* ============================================================================
    SriLankan Airlines — AI Email Automation Platform
    00_run_all.sql — run every script in order.
@@ -16,3 +19,4 @@
 :r ".\07_ef_history.sql"   -- optional: only when EF Core did NOT create the schema
 -- :r ".\08_optional.sql"      -- optional hardening; review and uncomment inside the file
 :r ".\09_faq_embeddings.sql"  -- embedding FAQ matching; skip if EF Core manages the schema
+:r ".\10_mail_safety.sql"

@@ -1,0 +1,446 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using EmailAutomation.Configuration;
+using EmailAutomation.Data;
+using EmailAutomation.Domain;
+using EmailAutomation.Services;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Xunit;
+
+namespace EmailAutomation.Tests;
+
+public class MailSafetyTests : IDisposable
+{
+    private readonly AppDbContext db = new(new DbContextOptionsBuilder<AppDbContext>().UseSqlite("Data Source=:memory:").Options);
+    private readonly FakeGraph graph = new();
+    private readonly IOptions<GraphOptions> config = Options.Create(new GraphOptions
+    {
+        Mailbox = "inbox@example.org", ClientState = "state", NotificationUrl = "https://example.org/notify",
+        AdminAddress = "admin@example.org"
+    });
+    private readonly SettingsService settings;
+    private readonly OutlookSyncService sync;
+    private readonly EscalationService escalations;
+    private readonly ResponseOrchestrator sender;
+    private readonly CaseService cases;
+    private readonly Email email = new()
+    {
+        GraphMessageId = "msg", ImmutableId = "msg", MailboxKey = "inbox@example.org",
+        SenderAddress = "a@example.net", ConversationId = "thread", BodyText = "How much checked baggage is allowed?",
+        Case = new Case { ReferenceNo = "SLK-2026-000123" }
+    };
+
+    public MailSafetyTests()
+    {
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
+        settings = new SettingsService(db);
+        sync = new OutlookSyncService(db, graph, NullLogger<OutlookSyncService>.Instance);
+        var history = new HistoryService(db);
+        cases = new CaseService(db, new ReferenceNumberGenerator(db, Options.Create(new AutomationOptions())), history);
+        escalations = new EscalationService(db, settings, history, new AuditService(db), sync);
+        sender = new ResponseOrchestrator(db, graph, history, escalations, settings, new OutboxService(db), sync, cases);
+        db.OutlookFolders.Add(new OutlookFolder { Purpose = "HumanInspect", FolderName = "humaninspect", GraphFolderId = "human" });
+        db.Emails.Add(email);
+        db.SaveChanges();
+    }
+
+    public void Dispose() => db.Dispose();
+
+    [Fact]
+    public void GraphHeadersAndRemoval()
+    {
+        using var doc = JsonDocument.Parse("""
+            {"value":[{"id":"deleted","@removed":{}},{"id":"m","from":null,"uniqueBody":{"content":"hello"},
+            "internetMessageHeaders":[{"name":"in-reply-to","value":"parent"},{"name":"References","value":"refs"},
+            {"name":"Auto-Submitted","value":"auto-replied"},{"name":"Precedence","value":"bulk"},
+            {"name":"List-Id","value":"list"},{"name":"X-Auto-Response-Suppress","value":"All"}]}]}
+            """);
+        var msg = Assert.Single(GraphMailboxClient.ParsePage(doc.RootElement).Messages);
+        Assert.Equal("", msg.FromAddress);
+        Assert.Equal("hello", msg.UniqueHtml);
+        Assert.Equal(("parent","refs","auto-replied","bulk","list","All"),
+            (msg.InReplyTo, msg.References, msg.AutoSubmitted, msg.Precedence, msg.ListId, msg.AutoResponseSuppress));
+    }
+
+    [Fact]
+    public async Task MixedBatchProcessesValidItemsExactlyOnceAndQueuesLifecycleWork()
+    {
+        using var payload = JsonDocument.Parse("""
+            [{"clientState":"wrong"},{"clientState":"state"},{"clientState":"state","resourceData":{"id":"a"}},
+             {"clientState":"state","resourceData":{"id":"a"}},{"clientState":"state","lifecycleEvent":"missed","subscriptionId":"s"}]
+            """);
+        var service = new WebhookNotificationService(db, config, NullLogger<WebhookNotificationService>.Instance);
+        Assert.Equal(2, await service.HandleAsync(payload.RootElement, default));
+        Assert.True(db.Emails.Single(e => e.GraphMessageId == "a").ObservationOnly);
+        Assert.Single(db.OutboxMessages.Where(o => o.Type == "graph-lifecycle"));
+    }
+
+    [Fact]
+    public async Task DeltaSkipsOldMailAndDeduplicates()
+    {
+        var service = new ReconciliationService(db, graph, config, settings, NullLogger<ReconciliationService>.Instance);
+        await service.RunAsync(default);
+        await service.RunAsync(default);
+        Assert.False(await db.Emails.AnyAsync(e => e.GraphMessageId == "old"));
+        Assert.Null((await db.Emails.SingleAsync(e => e.GraphMessageId == "new")).BodyText);
+        Assert.Equal("cursor", await settings.GetAsync("graph.inboxDeltaV2"));
+    }
+
+    [Fact]
+    public async Task RenewThenRecreate()
+    {
+        var service = new SubscriptionService(db, graph, config);
+        await service.RunAsync(default);
+        await service.RunAsync(default, "reauthorizationRequired", "s1");
+        await service.RunAsync(default, "subscriptionRemoved", "s1");
+        Assert.Equal(1, graph.Renewals);
+        Assert.Equal(2, graph.Subscriptions);
+    }
+
+    [Theory]
+    [InlineData("From: Colombo\nTo: London", "From: Colombo\nTo: London")]
+    [InlineData("New baggage question\nFrom: Alice\nSent: Wednesday\nTo: Bob\nSubject: refund", "New baggage question")]
+    [InlineData("New baggage question\nOn Wed, Alice wrote:\n> urgent", "New baggage question")]
+    [InlineData("?????????? ????\nSent from my iPhone", "?????????? ????")]
+    [InlineData("??? ?????????\n> old", "??? ?????????")]
+    public void SplitHistory(string body, string expected) => Assert.Equal(expected, HtmlText.StripQuotedHistory(body));
+
+    [Fact]
+    public void SafetySignalsOnlyConsiderCurrentText()
+    {
+        email.BodyText = "What is the allowance?\nFrom: Agent\nSent: Monday\nTo: customer\nPlease refund today";
+        Assert.Equal((false,false), EmailProcessor.SafetySignals(email));
+        email.UniqueText = "Please cancel my booking tomorrow";
+        Assert.Equal((true,true), EmailProcessor.SafetySignals(email));
+        email.UniqueText = "Okay";
+        Assert.Equal((false,false), EmailProcessor.SafetySignals(email));
+    }
+
+    [Fact]
+    public void ShortSubsetDoesNotProducePerfectScore()
+    {
+        var faq = new FaqQuestion { CanonicalQuestion = "checked baggage allowance international flights" };
+        Assert.True(FaqMatchingService.LexicalScore(["checked", "baggage"], faq) < 0.5m);
+    }
+
+    [Fact]
+    public async Task RepairRequeuesMissingMoveOnlyOnce()
+    {
+        await settings.SetAsync("automation.mode", "Automatic");
+        email.ProcessingStatus = EmailProcessingStatus.PendingHuman;
+        await db.SaveChangesAsync();
+        var ops = new MailboxOperations(db, graph, config, settings, escalations, sync, NullLogger<MailboxOperations>.Instance);
+        await ops.RunAsync(default);
+        await ops.RunAsync(default);
+        Assert.Equal("HumanInspect", Assert.Single(db.OutlookSyncActions).FolderName);
+    }
+
+    [Fact]
+    public async Task ThreeDeltaFailuresRaiseOneAlertAndSuccessResets()
+    {
+        await settings.SetAsync("automation.mode", "Automatic");
+        await settings.SetAsync("operations.digestAt", DateTime.UtcNow.ToString("O"));
+        var service = new ReconciliationService(db, graph, config, settings, NullLogger<ReconciliationService>.Instance);
+        var ops = new MailboxOperations(db, graph, config, settings, escalations, sync, NullLogger<MailboxOperations>.Instance);
+        graph.FailSync = true;
+        for (int i = 0; i < 3; i++) await Assert.ThrowsAsync<HttpRequestException>(() => service.RunAsync(default));
+        await ops.RunAsync(default);
+        await ops.RunAsync(default);
+        Assert.Equal(1, graph.Digests);
+        graph.FailSync = false;
+        await service.RunAsync(default);
+        Assert.Equal("0", await settings.GetAsync("graph.failures"));
+    }
+
+    [Fact]
+    public void HeadersAndAttachments()
+    {
+        SafetyResult Check() => MessageSafety.Evaluate(email, config.Value.Mailbox, new HashSet<string>());
+        email.BodyText = "Please explain Auto-Submitted: auto-generated";
+        email.SenderAddress = "rooted@example.net";
+        Assert.False(Check().Ignore);
+        email.SenderAddress = "administrator@example.org";
+        Assert.True(Check().RequiresHumanReview);
+        email.SenderAddress = config.Value.Mailbox;
+        Assert.False(Check().RequiresHumanReview);
+        email.SenderAddress = "a@example.net";
+        email.HasAttachments = true;
+        Assert.True(Check().RequiresHumanReview);
+        email.HasAttachments = false;
+        email.ListId = "list";
+        Assert.True(Check().IsAutoGenerated);
+    }
+
+    [Theory]
+    [InlineData(true,false,"URGENT")]
+    [InlineData(false,true,"TRANSACTIONAL_REQUEST")]
+    public async Task SafetyOverridesAi(bool urgent, bool transaction, string code)
+    {
+        await settings.SetAsync("automation.mode", "Automatic");
+        var engine = new DecisionEngine(db, settings, Options.Create(new AutomationOptions()));
+        var decision = await engine.DecideAsync(email, new EmailClassification { Urgency = Priority.Normal },
+            new FaqMatchResult(true, null, null, 1, 1, null), default, urgent, transaction);
+        Assert.Equal(code, decision.ReasonCode);
+        Assert.Equal(DecisionType.Escalate, decision.Decision);
+        Assert.Contains("scoringMethod", decision.ChecksJson);
+    }
+
+    private async Task<FaqQuestion> PrepareAsync()
+    {
+        await settings.SetAsync("automation.mode", "Automatic");
+        var category = new EmailCategory { Name = "Baggage" };
+        var faq = new FaqQuestion { Category = category, FaqId = 1, Version = 1, Intent = "Allowance",
+            ApprovalStatus = ApprovalStatus.Approved, EffectiveFrom = DateTime.UtcNow.AddDays(-1),
+            CanonicalQuestion = "Checked baggage allowance", ApprovedAnswer = "Sample answer" };
+        db.FaqQuestions.Add(faq);
+        db.AutomationRules.Add(new AutomationRule { Category = category, AutoReplyEnabled = true, Mode = AutomationMode.Automatic });
+        email.Classification = new EmailClassification { Category = category, Intent = faq.Intent, Language = "en",
+            ModelName = "test", PromptVersion = "test", Urgency = Priority.Normal };
+        await db.SaveChangesAsync();
+        return faq;
+    }
+
+    [Fact]
+    public async Task IntentAndEmbeddingsAreRequired()
+    {
+        await PrepareAsync();
+        var embeddings = new EmbeddingService(db, new NullEmbeddingProvider(), Options.Create(new AiOptions()), NullLogger<EmbeddingService>.Instance);
+        var matcher = new FaqMatchingService(db, embeddings, Options.Create(new AutomationOptions()));
+        var cls = email.Classification!;
+        Assert.Equal("embeddings-unavailable", (await matcher.MatchAsync(email, cls, default)).FailedStep);
+        cls.Intent = "Lost";
+        Assert.Equal("no-candidate", (await matcher.MatchAsync(email, cls, default)).FailedStep);
+    }
+
+    [Theory]
+    [InlineData("valid",1,1)]
+    [InlineData("paused",0,0)]
+    [InlineData("shadow",0,0)]
+    [InlineData("pause-after-draft",1,0)]
+    [InlineData("withdraw",1,0)]
+    [InlineData("language",1,0)]
+    public async Task SendTimeGuards(string scenario, int drafts, int sent)
+    {
+        var faq = await PrepareAsync();
+        await sender.QueueAutoReplyAsync(email, email.Case!, faq, default);
+        if (scenario == "paused") await settings.SetAsync("automation.paused", "true");
+        if (scenario == "shadow") await settings.SetAsync("automation.mode", "Shadow");
+        graph.AfterDraft = async () =>
+        {
+            if (scenario == "pause-after-draft") await settings.SetAsync("automation.paused", "true");
+            if (scenario == "withdraw") faq.IsActive = false;
+            if (scenario == "language") faq.LanguageCode = "ta";
+            await db.SaveChangesAsync();
+        };
+        await sender.SendPendingAsync(10, default);
+        Assert.Equal(drafts, graph.Drafts);
+        Assert.Equal(sent, graph.Sent);
+        Assert.Equal(sent == 1 ? SendStatus.Sent : SendStatus.Cancelled, (await db.OutgoingReplies.AsNoTracking().SingleAsync()).SendStatus);
+    }
+
+    [Theory]
+    [InlineData("draft", SendStatus.Sent)]
+    [InlineData("other", SendStatus.SendUnknown)]
+    public async Task UncertainDispatchNeverResends(string sentId, SendStatus expected)
+    {
+        var faq = await PrepareAsync();
+        var reply = await sender.QueueAutoReplyAsync(email, email.Case!, faq, default);
+        reply.SendStatus = SendStatus.SendUnknown;
+        reply.DraftMessageId = "draft";
+        reply.SendStartedAt = DateTime.UtcNow.AddMinutes(-2);
+        await db.SaveChangesAsync();
+        graph.SentId = sentId;
+        await sender.SendPendingAsync(10, default);
+        Assert.Equal(0, graph.Sent);
+        Assert.Equal(expected, reply.SendStatus);
+        if (expected == SendStatus.Sent) Assert.Equal(CaseStatus.Answered, email.Case!.Status);
+    }
+
+    [Fact]
+    public async Task StalledSendingEscalatesWithoutRetryAndDigestIsDaily()
+    {
+        var faq = await PrepareAsync();
+        var reply = await sender.QueueAutoReplyAsync(email, email.Case!, faq, default);
+        reply.SendStatus = SendStatus.Sending;
+        reply.SendStartedAt = DateTime.UtcNow.AddHours(-1);
+        await db.SaveChangesAsync();
+        var ops = new MailboxOperations(db, graph, config, settings, escalations, sync, NullLogger<MailboxOperations>.Instance);
+        await ops.RunAsync(default);
+        await ops.RunAsync(default);
+        Assert.Equal(0, graph.Sent);
+        Assert.Equal(1, graph.Digests);
+        Assert.Single(db.HumanEscalations);
+        Assert.Equal("HumanInspect", db.OutlookSyncActions.Single().FolderName);
+    }
+
+    [Fact]
+    public async Task OnlyLinkedCaseCanReplaceConversationOwner()
+    {
+        var original = email.Case!;
+        db.EmailThreads.Add(new EmailThread { ConversationId = email.ConversationId, Case = original });
+        await db.SaveChangesAsync();
+        await cases.CreateNewAsync(email, default);
+        Assert.Equal(original.Id, db.EmailThreads.Single().CaseId);
+        var linked = await cases.CreateNewAsync(email, default, original.Id);
+        Assert.Equal(linked.Id, db.EmailThreads.Single().CaseId);
+    }
+
+    [Fact]
+    public void SqlEnumChecksAgreeWithDomain()
+    {
+        var sql = File.ReadAllText(Path.GetFullPath("../../../../../database/sql/02_constraints.sql", AppContext.BaseDirectory));
+        var checks = Regex.Matches(sql, @"CHECK \(\[(\w+)\] IN \(([^)]+)\)\)");
+        Assert.True(checks.Count >= 18);
+        foreach (Match check in checks)
+        {
+            var values = check.Groups[2].Value.Replace("'", "").Split(',');
+            var types = typeof(SendStatus).Assembly.GetTypes().Where(t => t.IsEnum && t.Namespace == typeof(SendStatus).Namespace);
+            Assert.Contains(types, t => Enum.GetNames(t).Order().SequenceEqual(values.Order()));
+        }
+    }
+
+    [Theory]
+    [InlineData("How long does a refund take?", false)]
+    [InlineData("What is your refund policy?", false)]
+    [InlineData("Can you refund my booking?", true)]
+    [InlineData("Please check my refund status", true)]
+    [InlineData("What is your refund policy? Please refund me.", true)]
+    [InlineData("Refund", true)]
+    public void RefundInformationVsAction(string text, bool expected)
+    {
+        email.Subject = "Refund";
+        email.UniqueText = text;
+        Assert.Equal(expected, EmailProcessor.SafetySignals(email).Transactional);
+        email.Subject = "Refund my ticket";
+        Assert.True(EmailProcessor.SafetySignals(email).Transactional);
+    }
+
+    [Theory]
+    [InlineData("Shadow")]
+    [InlineData("Automatic")]
+    public async Task HumanFolderBlocksHydrationClassificationAndAllMoves(string mode)
+    {
+        await settings.SetAsync("automation.mode", mode);
+        graph.Parent = "human";
+        email.BodyText = null;
+        email.ProcessingStatus = EmailProcessingStatus.Processing;
+        var history = new HistoryService(db);
+        var ai = Options.Create(new AiOptions());
+        var automation = Options.Create(new AutomationOptions());
+        var embeddings = new EmbeddingService(db, new NullEmbeddingProvider(), ai, NullLogger<EmbeddingService>.Instance);
+        var processor = new EmailProcessor(db, graph, settings, new SuppressionService(db), cases,
+            new AiServiceLayer(db, new RulesClassificationProvider(), ai),
+            new FaqMatchingService(db, embeddings, automation), new DecisionEngine(db, settings, automation),
+            escalations, sender, sync, history, new FileBodyStore(Options.Create(new StorageOptions { Root = Path.GetTempPath() })),
+            config, NullLogger<EmailProcessor>.Instance);
+        await processor.ProcessAsync(email, "test", default);
+        Assert.Equal(EmailProcessingStatus.ManuallyHandled, email.ProcessingStatus);
+        Assert.Equal(0, graph.BodyReads);
+        Assert.Empty(db.AiProcessingLogs);
+        Assert.Empty(db.OutgoingReplies);
+        foreach (var purpose in new[] { "HumanInspect", "Ignored", "Automated" })
+            await sync.EnqueueFolderMoveAsync(email.Id, purpose, default);
+        await sync.ProcessPendingAsync(10, default);
+        Assert.All(db.OutlookSyncActions, action => Assert.Equal(SyncStatus.Skipped, action.Status));
+        Assert.Equal(0, graph.Moves);
+    }
+
+    [Fact]
+    public async Task HumanMovesMailAfterDraftBeforeSend()
+    {
+        var faq = await PrepareAsync();
+        await sender.QueueAutoReplyAsync(email, email.Case!, faq, default);
+        graph.AfterDraft = () => { graph.Parent = "human"; return Task.CompletedTask; };
+        await sender.SendPendingAsync(10, default);
+        Assert.Equal(1, graph.Drafts);
+        Assert.Equal(0, graph.Sent);
+        Assert.Equal(SendStatus.Cancelled, db.OutgoingReplies.Single().SendStatus);
+    }
+
+    private sealed class QueryEmbedding : IEmbeddingProvider
+    {
+        public bool IsConfigured => true;
+        public Task<EmbeddingProviderResult> EmbedAsync(IReadOnlyList<string> inputs, CancellationToken ct)
+        {
+            Assert.Contains("How long does a refund take?", Assert.Single(inputs));
+            return Task.FromResult(new EmbeddingProviderResult([[1f, 0f]], 0, null));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MatchStoredAnswerOrEscalateCloseAlternative(bool close)
+    {
+        var faq = await PrepareAsync();
+        email.UniqueText = "How long does a refund take?";
+        faq.Intent = email.Classification!.Intent = "refund time";
+        faq.CanonicalQuestion = email.UniqueText;
+        email.Classification.ConfidenceScore = 1;
+        var other = new FaqQuestion { CategoryId = faq.CategoryId, Intent = faq.Intent, FaqId = 2, Version = 1,
+            CanonicalQuestion = "What is the usual refund processing period?", ApprovedAnswer = "Different answer",
+            ApprovalStatus = ApprovalStatus.Approved, EffectiveFrom = faq.EffectiveFrom };
+        db.FaqQuestions.Add(other);
+        await db.SaveChangesAsync();
+        FaqEmbedding Row(FaqQuestion q, float[] vector) => new() { Model = "test", QuestionId = q.Id,
+            Dimensions = 2, SourceText = q.CanonicalQuestion, Vector = VectorMath.ToBytes(vector) };
+        db.FaqEmbeddings.AddRange(Row(faq, [1,0]), Row(other, close ? [0.9748f,0.2231f] : [0,1]));
+        await db.SaveChangesAsync();
+        var service = new EmbeddingService(db, new QueryEmbedding(), Options.Create(new AiOptions { EmbeddingModel = "test" }),
+            NullLogger<EmbeddingService>.Instance);
+        var automation = Options.Create(new AutomationOptions());
+        var match = await new FaqMatchingService(db, service, automation).MatchAsync(email, email.Classification, default);
+        var decision = await new DecisionEngine(db, settings, automation).DecideAsync(email, email.Classification, match, default);
+        Assert.Equal(faq.Id, match.Faq!.Id);
+        if (close)
+        {
+            Assert.Equal("ambiguous-match", match.FailedStep);
+            Assert.Equal(DecisionType.Escalate, decision.Decision);
+            return;
+        }
+        Assert.Equal(DecisionType.AutoReply, decision.Decision);
+        var reply = await sender.QueueAutoReplyAsync(email, email.Case!, match.Faq, default);
+        Assert.StartsWith(faq.ApprovedAnswer, reply.Body);
+        await sender.SendPendingAsync(10, default);
+        Assert.Equal(1, graph.Sent);
+    }
+
+    private class FakeGraph : IGraphMailboxClient
+    {
+        public bool IsConfigured => true;
+        public string SentId = "other";
+        public bool FailSync;
+        public int Drafts, Sent, Digests, Subscriptions, Renewals, Moves, BodyReads;
+        public Func<Task>? AfterDraft;
+        public string Parent = "inbox";
+        public Task<string> InboxIdAsync(CancellationToken ct) => Task.FromResult("inbox");
+        public Task<string?> GetParentFolderIdAsync(string id, CancellationToken ct) => Task.FromResult<string?>(Parent);
+        public async Task<string> CreateReplyDraftAsync(string id, string subject, string html, string[]? to, string[]? cc, string[]? bcc, CancellationToken ct)
+        {
+            Drafts++;
+            if (AfterDraft != null) await AfterDraft();
+            return "draft";
+        }
+        public Task SendDraftAsync(string id, CancellationToken ct) { Sent++; return Task.CompletedTask; }
+        public Task SendDigestAsync(string text, CancellationToken ct) { Digests++; return Task.CompletedTask; }
+        public Task<(string Id, DateTime ExpiresAt)> CreateSubscriptionAsync(CancellationToken ct) =>
+            Task.FromResult(("s" + ++Subscriptions, DateTime.UtcNow.AddDays(2)));
+        public Task RenewSubscriptionAsync(string id, DateTime expiresAt, CancellationToken ct) { Renewals++; return Task.CompletedTask; }
+        public Task<GraphDeltaPage> DeltaAsync(string? cursor, CancellationToken ct)
+        {
+            if (FailSync) throw new HttpRequestException();
+            GraphMessage Item(string id, int days) => new(id, "", null, null, null, "", null, "", "", "", DateTime.UtcNow.AddDays(days), false);
+            return Task.FromResult(new GraphDeltaPage([Item("old",-1),Item("new",1)], null, "cursor"));
+        }
+        public Task<GraphMessage> GetMessageAsync(string id, CancellationToken ct) { BodyReads++; throw new InvalidOperationException(); }
+        public Task<bool> DraftExistsAsync(string id, CancellationToken ct) => throw new NotImplementedException();
+        public Task<GraphMessage?> FindSentAsync(string id, string subject, string recipient, CancellationToken ct) =>
+            Task.FromResult<GraphMessage?>(new GraphMessage(SentId, id, null, null, null, "", null, recipient, subject, "", DateTime.UtcNow, false));
+        public Task MoveAsync(string id, string destination, CancellationToken ct) { Moves++; return Task.CompletedTask; }
+        public Task<string> EnsureFolderAsync(string name, CancellationToken ct) => throw new NotImplementedException();
+        public Task<GraphDeltaPage> SentItemsAsync(DateTime since, string? link, CancellationToken ct) => throw new NotImplementedException();
+    }
+}

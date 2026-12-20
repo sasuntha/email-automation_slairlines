@@ -92,13 +92,28 @@ public class OutboxPublisherWorker(IServiceScopeFactory scopeFactory, ILogger<Ou
                             await db.Emails.Where(e => e.GraphMessageId == graphId && e.ProcessingStatus == EmailProcessingStatus.Received)
                                 .ExecuteUpdateAsync(s => s.SetProperty(e => e.ProcessingStatus, EmailProcessingStatus.Queued), stoppingToken);
                         }
+                        else if (row.Type == "graph-lifecycle")
+                        {
+                            using var job = scopeFactory.CreateScope();
+                            using var doc = System.Text.Json.JsonDocument.Parse(row.Payload);
+                            var kind = doc.RootElement.GetProperty("kind").GetString();
+                            if (kind != "missed")
+                                await job.ServiceProvider.GetRequiredService<SubscriptionService>().RunAsync(stoppingToken,
+                                    kind, doc.RootElement.GetProperty("id").GetString());
+                            if (kind is "missed" or "subscriptionRemoved")
+                                await job.ServiceProvider.GetRequiredService<ReconciliationService>().RunAsync(stoppingToken);
+                        }
                         row.PublishedAt = DateTime.UtcNow;
                     }
                     catch (Exception ex)
                     {
                         row.Attempts++;
-                        row.LastError = ex.Message;
-                        if (row.Attempts >= 10) row.PublishedAt = DateTime.UtcNow;
+                        row.LastError = ex.Message.Length > 1000 ? ex.Message[..1000] : ex.Message;
+                        if (row.Attempts >= 10)
+                        {
+                            logger.LogCritical(ex, "Outbox job {Id} ({Type}) exhausted retries", row.Id, row.Type);
+                            row.PublishedAt = DateTime.UtcNow;
+                        }
                     }
                 }
                 await db.SaveChangesAsync(stoppingToken);
@@ -139,7 +154,7 @@ public class ReplySendingWorker(IServiceScopeFactory scopeFactory, ILogger<Reply
     }
 }
 
-public class RecoverySweepWorker(IServiceScopeFactory scopeFactory, IOptions<AutomationOptions> options, ILogger<RecoverySweepWorker> logger) : BackgroundService
+public class RecoverySweepWorker(IServiceScopeFactory scopeFactory, ILogger<RecoverySweepWorker> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -156,6 +171,7 @@ public class RecoverySweepWorker(IServiceScopeFactory scopeFactory, IOptions<Aut
                         .SetProperty(e => e.ProcessingStatus, EmailProcessingStatus.Queued)
                         .SetProperty(e => e.ProcessingLeaseExpiresAt, (DateTime?)null)
                         .SetProperty(e => e.ProcessingWorkerId, (string?)null), stoppingToken);
+                await scope.ServiceProvider.GetRequiredService<MailboxOperations>().RunAsync(stoppingToken);
                 if (requeued > 0) logger.LogWarning("Requeued {Count} emails with expired processing leases", requeued);
                 await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);
             }

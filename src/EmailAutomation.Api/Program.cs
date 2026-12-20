@@ -74,6 +74,7 @@ builder.Services.AddScoped<AiServiceLayer>();
 builder.Services.AddScoped<FileBodyStore>();
 builder.Services.AddScoped<OutboxService>();
 builder.Services.AddScoped<OutlookSyncService>();
+builder.Services.AddScoped<MailboxOperations>();
 builder.Services.AddScoped<ResponseOrchestrator>();
 builder.Services.AddScoped<EmailProcessor>();
 builder.Services.AddScoped<WebhookNotificationService>();
@@ -92,7 +93,7 @@ builder.Services.AddHostedService<SubscriptionRenewalWorker>();
 
 var auth = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();
 var configuredRoles = (auth.ValidRoles ?? Array.Empty<string>()).DefaultIfEmpty("Administrator").ToArray();
-if (builder.Environment.IsProduction())
+if (!builder.Environment.IsDevelopment())
 {
     if (!auth.Mode.Equals("EntraId", StringComparison.OrdinalIgnoreCase))
         throw new InvalidOperationException("Production requires Auth:Mode=EntraId.");
@@ -100,13 +101,6 @@ if (builder.Environment.IsProduction())
         throw new InvalidOperationException("Production requires Auth:TenantId and Auth:Audience.");
     if (configuredRoles.Length != 1 || !configuredRoles[0].Equals("Administrator", StringComparison.OrdinalIgnoreCase))
         throw new InvalidOperationException("Production requires Auth:ValidRoles to contain only Administrator.");
-}
-
-void AddConfiguredRolePolicy(AuthorizationPolicyBuilder policy, params string[] policyRoles)
-{
-    var allowedRoles = policyRoles.Intersect(configuredRoles, StringComparer.OrdinalIgnoreCase).ToArray();
-    if (allowedRoles.Length == 0) policy.RequireAssertion(_ => false);
-    else policy.RequireRole(allowedRoles);
 }
 
 builder.Services.AddAuthentication(options =>
@@ -119,6 +113,7 @@ if (auth.Mode.Equals("EntraId", StringComparison.OrdinalIgnoreCase))
 {
     builder.Services.AddAuthentication().AddJwtBearer(options =>
     {
+        options.MapInboundClaims = false;
         options.Authority = $"https://login.microsoftonline.com/{auth.TenantId}/v2.0";
         options.TokenValidationParameters = new Microsoft.IdentityModel.Tokens.TokenValidationParameters
         {
@@ -134,13 +129,10 @@ if (auth.Mode.Equals("EntraId", StringComparison.OrdinalIgnoreCase))
 
 builder.Services.AddAuthorization(options =>
 {
-    options.AddPolicy("AnyStaff", policy => AddConfiguredRolePolicy(policy, configuredRoles));
-    options.AddPolicy("CaseWrite", policy => AddConfiguredRolePolicy(policy, "Agent", "Supervisor", "Administrator"));
-    options.AddPolicy("KbWrite", policy => AddConfiguredRolePolicy(policy, "KnowledgeBaseEditor", "Administrator"));
-    options.AddPolicy("KbApprove", policy => AddConfiguredRolePolicy(policy, "KnowledgeBaseApprover", "Administrator"));
-    options.AddPolicy("OpsWrite", policy => AddConfiguredRolePolicy(policy, "Operations", "Administrator"));
-    options.AddPolicy("OpsRead", policy => AddConfiguredRolePolicy(policy, "Operations", "Supervisor", "Administrator", "Auditor"));
-    options.AddPolicy("AdminOnly", policy => AddConfiguredRolePolicy(policy, "Administrator"));
+    var admin = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().RequireRole("Administrator").Build();
+    options.FallbackPolicy = admin;
+    foreach (var name in new[] { "AnyStaff", "CaseWrite", "KbWrite", "KbApprove", "OpsWrite", "OpsRead", "AdminOnly" })
+        options.AddPolicy(name, admin);
 });
 
 builder.Services.AddCors(options => options.AddPolicy("portal", policy => policy
@@ -174,18 +166,33 @@ using (var scope = app.Services.CreateScope())
     await DbInitializer.SeedAsync(db);
 }
 
+app.MapGet("/api/admin/session", (ClaimsPrincipal user) => Results.Ok(new
+{
+    name = user.Identity?.Name, role = "Administrator"
+})).RequireAuthorization("AdminOnly");
+
 app.MapGet("/api/health", async (AppDbContext db, IOptions<GraphOptions> graph, IOptions<AiOptions> ai, IOptions<AuthOptions> authOptions) =>
 {
-    var dbOk = await db.Database.CanConnectAsync();
+    if (!await db.Database.CanConnectAsync())
+        return Results.Json(new { status = "degraded", database = "down" }, statusCode: 503);
     var queued = await db.Emails.CountAsync(e => e.ProcessingStatus == EmailAutomation.Domain.EmailProcessingStatus.Queued);
     var processing = await db.Emails.CountAsync(e => e.ProcessingStatus == EmailAutomation.Domain.EmailProcessingStatus.Processing);
     var pendingReplies = await db.OutgoingReplies.CountAsync(r => r.SendStatus == EmailAutomation.Domain.SendStatus.Pending);
     var subscription = await db.WebhookSubscriptions.OrderByDescending(s => s.Id).FirstOrDefaultAsync();
+    var credentials = new[] { graph.Value.TenantId, graph.Value.ClientId, graph.Value.ClientSecret, graph.Value.Mailbox }
+        .All(s => !string.IsNullOrWhiteSpace(s));
+    var webhookConfigured = Uri.TryCreate(graph.Value.NotificationUrl, UriKind.Absolute, out var url) &&
+        url.Scheme == Uri.UriSchemeHttps && !string.IsNullOrWhiteSpace(graph.Value.ClientState);
+    var lastDeltaSuccess = await db.SystemSettings.Where(s => s.Key == "graph.lastSuccess").Select(s => s.Value).FirstOrDefaultAsync();
+    int.TryParse(await db.SystemSettings.Where(s => s.Key == "graph.failures").Select(s => s.Value).FirstOrDefaultAsync(), out var deltaFailures);
+    var outlookReady = credentials && webhookConfigured && subscription?.Status == "Active" &&
+        subscription.ExpiresAt > DateTime.UtcNow && deltaFailures < 3 &&
+        DateTimeOffset.TryParse(lastDeltaSuccess, out var last) && last > DateTimeOffset.UtcNow.AddMinutes(-15);
     return Results.Ok(new
     {
-        status = dbOk ? "ok" : "degraded",
-        database = dbOk ? "up" : "down",
-        graphConfigured = graph.Value is { TenantId: not "", ClientId: not "", Mailbox: not "" },
+        status = outlookReady ? "ok" : "degraded",
+        database = "up",
+        graphConfigured = credentials, outlookReady, webhookConfigured, lastDeltaSuccess, deltaFailures,
         aiProvider = string.IsNullOrWhiteSpace(ai.Value.ApiKey) ? "Rules" : ai.Value.Provider,
         authMode = authOptions.Value.Mode,
         queue = new { queued, processing, pendingReplies },
@@ -197,10 +204,10 @@ app.MapPost("/api/webhooks/microsoft-graph", async (HttpRequest request, Webhook
 {
     try
     {
+        if (request.Query.TryGetValue("validationToken", out var token))
+            return Results.Text(token.ToString(), "text/plain");
         using var doc = await JsonDocument.ParseAsync(request.Body);
         var root = doc.RootElement;
-        if (root.TryGetProperty("validationTokens", out var tokens) && tokens.ValueKind == JsonValueKind.Array)
-            return Results.Ok(handler.ValidationResponse(tokens.EnumerateArray().Select(t => t.GetString() ?? "").ToArray()));
         if (root.TryGetProperty("value", out var values))
         {
             await handler.HandleAsync(values, request.HttpContext.RequestAborted);
@@ -221,6 +228,7 @@ app.MapPost("/api/webhooks/microsoft-graph", async (HttpRequest request, Webhook
 
 app.MapPost("/api/dev/inbound", async (DevInboundRequest body, DevIngestionService ingestion, IOptions<GraphOptions> graph, IConfiguration config, HttpContext http) =>
 {
+    if (!app.Environment.IsDevelopment()) return Results.NotFound();
     if (graph.Value is { TenantId: not "", Mailbox: not "" } && !config.GetValue<bool>("Dev:AllowInbound"))
         return Results.NotFound();
     if (string.IsNullOrWhiteSpace(body.Sender) || !body.Sender.Contains('@'))
@@ -261,6 +269,8 @@ public sealed class DevAuthHandler(IOptionsMonitor<DevAuthOptions> options, ILog
     {
         var role = Request.Headers["X-Dev-Role"].FirstOrDefault();
         var user = Request.Headers["X-Dev-User"].FirstOrDefault() ?? "dev-user";
+        if (Context.Connection.RemoteIpAddress is not { } ip || !System.Net.IPAddress.IsLoopback(ip))
+            return Task.FromResult(AuthenticateResult.Fail("Local development only."));
         if (string.IsNullOrWhiteSpace(role))
             return Task.FromResult(AuthenticateResult.NoResult());
 

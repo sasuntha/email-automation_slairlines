@@ -26,6 +26,12 @@ public class SettingsService(AppDbContext db)
     public async Task<string> ModeAsync() =>
         await GetAsync("automation.mode") ?? "Shadow";
 
+    public async Task<bool> IsShadowAsync() =>
+        (await ModeAsync()).Equals("Shadow", StringComparison.OrdinalIgnoreCase);
+
+    public async Task<bool> CanSendAsync() =>
+        (await ModeAsync()).Equals("Automatic", StringComparison.OrdinalIgnoreCase) && !await IsPausedAsync();
+
     public async Task<int> SlaMinutesAsync(Priority priority)
     {
         var raw = await GetAsync($"sla.{priority}.minutes");
@@ -86,22 +92,31 @@ public class ReferenceNumberGenerator(AppDbContext db, Microsoft.Extensions.Opti
 {
     public async Task<string> NextAsync(CancellationToken ct = default)
     {
-        var year = DateTime.UtcNow.Year;
-        await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        var counter = await db.ReferenceCounters.SingleOrDefaultAsync(c => c.Year == year, ct);
-        if (counter is null)
+        return await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
-            counter = new ReferenceCounter { Year = year, LastValue = 0 };
-            db.ReferenceCounters.Add(counter);
-            await db.SaveChangesAsync(ct);
-        }
+            // A retry must read the committed counter again after rollback.
+            foreach (var entry in db.ChangeTracker.Entries<ReferenceCounter>().ToList())
+                entry.State = EntityState.Detached;
+            var year = DateTime.UtcNow.Year;
+            await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+            var counter = db.Database.IsSqlServer()
+                ? await db.ReferenceCounters.FromSqlInterpolated(
+                    $"SELECT * FROM dbo.ReferenceCounters WITH (UPDLOCK, HOLDLOCK) WHERE [Year] = {year}").SingleOrDefaultAsync(ct)
+                : await db.ReferenceCounters.SingleOrDefaultAsync(c => c.Year == year, ct);
+            if (counter is null)
+            {
+                counter = new ReferenceCounter { Year = year, LastValue = 0 };
+                db.ReferenceCounters.Add(counter);
+                await db.SaveChangesAsync(ct);
+            }
 
-        await db.ReferenceCounters
-            .Where(c => c.Year == year)
-            .ExecuteUpdateAsync(s => s.SetProperty(c => c.LastValue, c => c.LastValue + 1), ct);
-        var value = await db.ReferenceCounters.Where(c => c.Year == year).Select(c => c.LastValue).FirstAsync(ct);
-        await tx.CommitAsync(ct);
-        return ReferenceNumber.Format(options.Value.ReferencePrefix, year, value);
+            await db.ReferenceCounters
+                .Where(c => c.Year == year)
+                .ExecuteUpdateAsync(s => s.SetProperty(c => c.LastValue, c => c.LastValue + 1), ct);
+            var value = await db.ReferenceCounters.Where(c => c.Year == year).Select(c => c.LastValue).FirstAsync(ct);
+            await tx.CommitAsync(ct);
+            return ReferenceNumber.Format(options.Value.ReferencePrefix, year, value);
+        });
     }
 }
 

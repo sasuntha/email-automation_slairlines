@@ -9,11 +9,22 @@ import { Faqs } from './pages/faqs';
 import { Automation } from './pages/automation';
 import { Operations } from './pages/operations';
 
+import { Component } from '@angular/core';
+import { administratorOnly } from './core/auth';
+
+@Component({
+  standalone: true,
+  template: '<main style="margin:4rem auto;max-width:34rem"><h1>Administrator access required</h1><p>Sign in through the administrator portal or check your connection. Customer service staff can read and reply in the humaninspect folder in Outlook.</p><a href="/dashboard">Try again</a></main>',
+})
+class AccessRequired {}
+
 export const routes: Routes = [
+  { path: 'access-required', component: AccessRequired },
   { path: 'login', redirectTo: 'dashboard', pathMatch: 'full' },
   {
     path: '',
     component: Shell,
+    canActivate: [administratorOnly],
     children: [
       { path: '', redirectTo: 'dashboard', pathMatch: 'full' },
       { path: 'dashboard', component: Dashboard, data: { title: 'Dashboard', icon: 'space_dashboard' } },
