@@ -14,7 +14,7 @@ public sealed record GraphMessage(
     string FromAddress, string? FromName, string Recipients, string Subject, string BodyHtml,
     DateTime ReceivedDateTime, bool HasAttachments, DateTime? SentDateTime = null,
     string? UniqueHtml = null, string? AutoSubmitted = null, string? Precedence = null,
-    string? ListId = null, string? AutoResponseSuppress = null);
+    string? ListId = null, string? AutoResponseSuppress = null, bool HasAutomaticMailHeader = false);
 
 public sealed record GraphDeltaPage(List<GraphMessage> Messages, string? NextLink, string? DeltaLink);
 
@@ -106,7 +106,7 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
         using var request = await RequestAsync(HttpMethod.Get, url, ct);
         using var response = await http.SendAsync(request, ct);
         var body = await response.Content.ReadAsStringAsync(ct);
-        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"Graph GET message folder failed ({(int)response.StatusCode}): {body}");
+        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"Graph GET message folder failed ({(int)response.StatusCode})", null, response.StatusCode);
         var root = JsonDocument.Parse(body).RootElement;
         return root.TryGetProperty("parentFolderId", out var folder) ? folder.GetString() : null;
     }
@@ -351,10 +351,23 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
             return string.Join("; ", parts);
         }
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var automatic = false;
         if (e.TryGetProperty("internetMessageHeaders", out var values) && values.ValueKind == JsonValueKind.Array)
+        {
             foreach (var header in values.EnumerateArray())
-                if (header.TryGetProperty("name", out var key) && header.TryGetProperty("value", out var value))
-                    headers.TryAdd(key.GetString() ?? "", value.GetString()?.Trim() ?? "");
+            {
+                if (!header.TryGetProperty("name", out var key) || !header.TryGetProperty("value", out var value)) continue;
+                var name = key.GetString()?.Trim() ?? "";
+                var text = value.GetString()?.Trim() ?? "";
+                headers.TryAdd(name, text);
+                // Inspect every occurrence, without storing unsubscribe URLs or their tokens.
+                if (name.Equals("List-Unsubscribe", StringComparison.OrdinalIgnoreCase))
+                    automatic |= text.Length > 0;
+                if (name.Equals("X-Autoreply", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("X-Autorespond", StringComparison.OrdinalIgnoreCase))
+                    automatic |= text.Split(';')[0].Trim().ToLowerInvariant() is not ("" or "no" or "false" or "0" or "off" or "none");
+            }
+        }
 
         string? Sender(string property) =>
             e.TryGetProperty("from", out var from) && from.ValueKind == JsonValueKind.Object &&
@@ -376,7 +389,7 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
             e.TryGetProperty("uniqueBody", out var unique) && unique.ValueKind == JsonValueKind.Object &&
                 unique.TryGetProperty("content", out var content) ? content.GetString() : null,
             headers.GetValueOrDefault("Auto-Submitted"), headers.GetValueOrDefault("Precedence"),
-            headers.GetValueOrDefault("List-Id"), headers.GetValueOrDefault("X-Auto-Response-Suppress"));
+            headers.GetValueOrDefault("List-Id"), headers.GetValueOrDefault("X-Auto-Response-Suppress"), automatic);
     }
 }
 

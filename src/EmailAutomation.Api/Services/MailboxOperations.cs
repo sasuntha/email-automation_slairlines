@@ -7,11 +7,17 @@ using Microsoft.Extensions.Options;
 namespace EmailAutomation.Services;
 
 public class MailboxOperations(AppDbContext db, IGraphMailboxClient graph, IOptions<GraphOptions> options,
-    SettingsService settings, EscalationService escalations, OutlookSyncService sync, ILogger<MailboxOperations> logger)
+    SettingsService settings, EscalationService escalations, OutlookSyncService sync, ILogger<MailboxOperations> logger,
+    IOptions<AutomationOptions> automation)
 {
     public async Task RunAsync(CancellationToken ct)
     {
-        if (await settings.IsShadowAsync()) return;
+        if (await settings.IsShadowAsync())
+        {
+            if (automation.Value.AdminAlertsInShadow && graph.IsConfigured)
+                await ReportAsync(DateTime.UtcNow, ct, alertsOnly: true);
+            return;
+        }
         var now = DateTime.UtcNow;
         await RecoverRepliesAsync(now.AddMinutes(-15), ct);
         if (!graph.IsConfigured) return;
@@ -45,7 +51,7 @@ public class MailboxOperations(AppDbContext db, IGraphMailboxClient graph, IOpti
     private async Task RepairFoldersAsync(DateTime cutoff, CancellationToken ct)
     {
         var pending = await db.Emails.Where(e => !e.ObservationOnly && !e.GraphMessageId.StartsWith("dev-") &&
-            e.ProcessingStatus == EmailProcessingStatus.PendingHuman &&
+            e.ProcessingStatus == EmailProcessingStatus.PendingHuman && e.IgnoreReason != OutlookSyncService.MissingMessage &&
             (e.FolderCheckedAt == null || e.FolderCheckedAt < cutoff) &&
             !db.OutlookSyncActions.Any(a => a.EmailId == e.Id && a.FolderName == "HumanInspect" &&
                 (a.Status == SyncStatus.Pending || a.Status == SyncStatus.Retrying)))
@@ -58,6 +64,8 @@ public class MailboxOperations(AppDbContext db, IGraphMailboxClient graph, IOpti
             {
                 if (!await sync.IsOutsideInboxAsync(email, ct))
                     await sync.EnqueueFolderMoveAsync(email.Id, "HumanInspect", ct);
+                else if (email.IgnoreReason == OutlookSyncService.MissingMessage)
+                    logger.LogWarning("Outlook message for email {Id} is missing. Human review remains open.", email.Id);
             }
             catch (HttpRequestException ex)
             {
@@ -67,7 +75,7 @@ public class MailboxOperations(AppDbContext db, IGraphMailboxClient graph, IOpti
         }
     }
 
-    private async Task ReportAsync(DateTime now, CancellationToken ct)
+    private async Task ReportAsync(DateTime now, CancellationToken ct, bool alertsOnly = false)
     {
         var address = options.Value.AdminAddress;
         if (string.IsNullOrWhiteSpace(address) || address.Equals(options.Value.Mailbox, StringComparison.OrdinalIgnoreCase)) return;
@@ -77,6 +85,13 @@ public class MailboxOperations(AppDbContext db, IGraphMailboxClient graph, IOpti
         var alert = failures >= 3 && await settings.GetAsync("operations.alerted") != "true";
         if (failures < 3 && await settings.GetAsync("operations.alerted") == "true")
             await settings.SetAsync("operations.alerted", "false");
+        if (alertsOnly)
+        {
+            if (!alert || !await settings.IsShadowAsync()) return;
+            await graph.SendDigestAsync($"Shadow mode: inbox synchronization failed {failures} consecutive times. Check the administrator portal.", ct);
+            await settings.SetAsync("operations.alerted", "true");
+            return;
+        }
         if (!alert && last > now.AddDays(-1)) return;
         var ignored = await db.Emails.Where(e => e.ProcessingStatus == EmailProcessingStatus.Ignored &&
             !e.ObservationOnly && e.ReceivedAt >= last).GroupBy(e => e.IgnoreReason)
@@ -87,6 +102,7 @@ public class MailboxOperations(AppDbContext db, IGraphMailboxClient graph, IOpti
             Consecutive inbox sync failures: {failures}
             Last successful inbox sync: {await settings.GetAsync("graph.lastSuccess") ?? "unknown"}
             Open escalations: {await open.CountAsync(ct)}
+            Pending reviews with missing Outlook messages: {await db.Emails.CountAsync(e => e.ProcessingStatus == EmailProcessingStatus.PendingHuman && e.IgnoreReason == OutlookSyncService.MissingMessage, ct)}
             Urgent: {await open.CountAsync(e => e.Priority == Priority.Urgent, ct)}
             Verify Sent Items or Drafts: {await open.CountAsync(e => e.ReasonCode == "VERIFY_SENT_ITEMS" || e.ReasonCode == "STALLED_DRAFT", ct)}
             Failed folder actions since {last:u}: {await db.OutlookSyncActions.CountAsync(a => a.UpdatedAt >= last && a.Status == SyncStatus.Failed, ct)}

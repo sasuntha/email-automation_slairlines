@@ -44,12 +44,22 @@ public class OutboxService(AppDbContext db)
 
 public class OutlookSyncService(AppDbContext db, IGraphMailboxClient graph, ILogger<OutlookSyncService> logger)
 {
+    internal const string MissingMessage = "GRAPH_MESSAGE_NOT_FOUND";
+
     // Check only folder metadata. Never create a folder to decide whether a message can be processed.
     public async Task<bool> IsOutsideInboxAsync(Email email, CancellationToken ct)
     {
         if (email.GraphMessageId.StartsWith("dev-", StringComparison.Ordinal)) return false;
         if (!graph.IsConfigured) throw new GraphNotConfiguredException();
-        var parent = await graph.GetParentFolderIdAsync(email.GraphMessageId, ct);
+        if (email.IgnoreReason == MissingMessage) return true;
+        string? parent;
+        try { parent = await graph.GetParentFolderIdAsync(email.GraphMessageId, ct); }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            // Only a 404 on this specific message is terminal. Keep its human case open.
+            email.IgnoreReason = MissingMessage;
+            return true;
+        }
         if (string.IsNullOrWhiteSpace(parent)) throw new InvalidOperationException("MESSAGE_PARENT_FOLDER_UNKNOWN");
         return !string.Equals(parent, await graph.InboxIdAsync(ct), StringComparison.Ordinal);
     }
@@ -386,7 +396,7 @@ public class ResponseOrchestrator(AppDbContext db, IGraphMailboxClient graph, Hi
         if (StatusRules.CanTransition(previousStatus, nextStatus))
             email.ProcessingStatus = nextStatus;
         if (reason == "OUTSIDE_INBOX")
-            email.IgnoreReason = reason;
+            email.IgnoreReason ??= reason;
         email.ProcessingLeaseExpiresAt = null;
         email.ProcessingWorkerId = null;
         reply.SendStatus = SendStatus.Cancelled;

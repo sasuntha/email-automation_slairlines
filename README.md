@@ -39,7 +39,7 @@ ASP.NET Core webhook ──► transactional outbox ──► database-backed du
 
 - **Webhook ingestion** with `clientState` validation, validation-token handshake, HTTP 202 acknowledgement, and a single database-outage path (returns 500 so Graph retries).
 - **Delta reconciliation** of the inbox every five minutes, plus a Graph subscription create/renew worker.
-- **Safety pre-filter** uses Graph headers and exact system addresses. The monitored address is ignored. Internal inquiries, unknown senders and messages flagged by Graph as having attachments require review. Inline images alone may not set that flag. No attachment scanner is installed.
+- **Safety pre-filter** checks automated mail, system senders, suppression and spam before attachments. It recognises List-Unsubscribe and positive X-Autoreply or X-Autorespond headers. The monitored address is ignored. Other internal inquiries, unknown senders and remaining messages flagged by Graph as having attachments require review. Inline images alone may not set that flag. No attachment scanner is installed.
 - **Case management**: `SLK-YYYY-NNNNNN` references from an atomic SQL counter, participants with authorisation status, thread matching by reference → conversation ID → In-Reply-To/References → sender+subject fallback, reopen/merge/split, linked cases, and case history.
 - **Two-stage AI decision**: structured classification (11 required fields, schema validation, one repair attempt) followed by deterministic FAQ matching with separate classification and match thresholds.
 - **Decision engine** records checks, scoring method and safety flags in `ReplyDecisions.ChecksJson`. Urgent and transactional signals override the classifier. Automatic replies require an approved FAQ matching the category, intent and language.
@@ -142,6 +142,7 @@ Automation checks the parent folder ID before retrieving a body and at processin
 | `Graph__Mailbox` | Monitored mailbox UPN |
 | `Graph__NotificationUrl` | Public HTTPS webhook URL |
 | `Graph__ClientState` | Unique shared notification secret. Replace the example value. |
+| `Automation__AdminAlertsInShadow` | Set to `true` to email the configured administrator after three consecutive inbox sync failures in Shadow. Defaults to `false`. No customer replies, daily digests or folder moves run in Shadow. |
 | `Graph__AdminAddress` | Separate Outlook recipient for aggregate digests and sync alerts. Leave blank to disable mail reports. |
 | `Ai__Provider` | `AzureOpenAI`, `OpenAI`, `Gemini` or `Rules` |
 | `Ai__ApiKey`, `Ai__Endpoint`, `Ai__Deployment`, `Ai__Model` | Provider settings |
@@ -187,6 +188,7 @@ Local SQLite databases use `EnsureCreated`. For an existing SQLite installation,
 - `/api/health` reports `outlookReady` from credentials, webhook configuration, subscription status and a recent successful delta run. It does not test sending permissions. A degraded status is expected for offline development.
 - Run [the Shadow review query](database/sql/shadow_review.sql). Compare predicted FAQ IDs to independently labelled messages, including cases requiring a human. Measure false automatic replies by language and intent. Tune embedding similarity and margin on a development sample, then verify on a separate sample before enabling a category.
 - A daily digest includes ignored counts by reason, open and urgent escalations, stalled replies and failed moves. After three consecutive delta failures a critical log is emitted and the next operations sweep attempts an earlier report if configured. Monitor logs separately because an Outlook outage can also prevent digest delivery.
+- A missing message (HTTP 404 on its parent folder lookup) is marked `GRAPH_MESSAGE_NOT_FOUND`. Routine folder checks stop for that item while the human case stays open. Review missing messages in Outlook and the portal. Permission, throttling and server errors remain retryable.
 - A sweep checks pending-human mail in batches and requeues missing moves. After 15 minutes, abandoned drafts and unconfirmed sends are cancelled locally and escalated. Check **Sent Items and Drafts** before a manual response. A created Outlook draft may remain after cancellation. A cancelled send with uncertain delivery may already have reached the customer.
 - Replaying a failed message recomputes the FAQ match and decision while preserving audit history. A prior automatic reply record blocks a second automatic reply.
 

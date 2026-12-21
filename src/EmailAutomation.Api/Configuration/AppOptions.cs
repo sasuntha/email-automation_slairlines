@@ -66,6 +66,7 @@ public class AutomationOptions
     public int DailyReplyLimitPerSender { get; set; } = 3;
     public int MaxDeliveryCount { get; set; } = 5;
     public int LeaseMinutes { get; set; } = 10;
+    public bool AdminAlertsInShadow { get; set; }
     public string DefaultMode { get; set; } = "Shadow";
     public string PolicyVersion { get; set; } = "v1";
     /// <summary>

@@ -116,7 +116,7 @@ export class Automation implements OnInit {
   categories: any[] = [];
   readonly displayed = ['category', 'language', 'enabled', 'conf', 'match', 'mode'];
   readonly modes = [
-    { value: 'Shadow', label: 'Shadow mode', description: 'Record recommendations without creating drafts, moving mail or sending messages. Review results before enabling automation.' },
+    { value: 'Shadow', label: 'Shadow mode', description: 'Record recommendations without creating drafts, moving mail or replying to customers. Optional sync alerts go only to the administrator.' },
     { value: 'HumanApprovedDrafts', label: 'Human review', description: 'Route inquiries to humaninspect. Staff review and reply from Outlook.' },
     { value: 'Automatic', label: 'Automatic replies', description: 'Approved text is sent automatically when every policy check passes. Enable only for proven low-risk categories.' },
   ];

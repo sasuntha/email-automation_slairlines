@@ -47,6 +47,10 @@ public class MailSafetyTests : IDisposable
         db.SaveChanges();
     }
 
+    private MailboxOperations Operations(bool alertsInShadow = false) =>
+        new(db, graph, config, settings, escalations, sync, NullLogger<MailboxOperations>.Instance,
+            Options.Create(new AutomationOptions { AdminAlertsInShadow = alertsInShadow }));
+
     public void Dispose() => db.Dispose();
 
     [Fact]
@@ -102,16 +106,22 @@ public class MailSafetyTests : IDisposable
 
     [Theory]
     [InlineData("From: Colombo\nTo: London", "From: Colombo\nTo: London")]
+    [InlineData("From: Colombo\nTo: London\nDate: 12 Dec", "From: Colombo\nTo: London\nDate: 12 Dec")]
+    [InlineData("Please check my flight\nFrom: Colombo\nTo: London\nDate: 12 Dec\nFlight cancelled", "Please check my flight\nFrom: Colombo\nTo: London\nDate: 12 Dec\nFlight cancelled")]
+    [InlineData("Please check my flight\nFrom: Alice\nDate: 12 Dec\nSubject: Original", "Please check my flight")]
     [InlineData("New baggage question\nFrom: Alice\nSent: Wednesday\nTo: Bob\nSubject: refund", "New baggage question")]
     [InlineData("New baggage question\nOn Wed, Alice wrote:\n> urgent", "New baggage question")]
-    [InlineData("?????????? ????\nSent from my iPhone", "?????????? ????")]
-    [InlineData("??? ?????????\n> old", "??? ?????????")]
+    [InlineData("ප්‍රශ්නයක් තිබේ\nSent from my iPhone", "ප්‍රශ්නයක් තිබේ")]
+    [InlineData("பயண விவரங்கள்\n> old", "பயண விவரங்கள்")]
     public void SplitHistory(string body, string expected) => Assert.Equal(expected, HtmlText.StripQuotedHistory(body));
 
     [Fact]
     public void SafetySignalsOnlyConsiderCurrentText()
     {
         email.BodyText = "What is the allowance?\nFrom: Agent\nSent: Monday\nTo: customer\nPlease refund today";
+        // Without a subject the block is ambiguous. Retain it so safety checks cannot miss a request.
+        Assert.Equal((true,true), EmailProcessor.SafetySignals(email));
+        email.BodyText = "What is the allowance?\nFrom: Agent\nSent: Monday\nTo: customer\nSubject: Old request\nPlease refund today";
         Assert.Equal((false,false), EmailProcessor.SafetySignals(email));
         email.UniqueText = "Please cancel my booking tomorrow";
         Assert.Equal((true,true), EmailProcessor.SafetySignals(email));
@@ -132,7 +142,7 @@ public class MailSafetyTests : IDisposable
         await settings.SetAsync("automation.mode", "Automatic");
         email.ProcessingStatus = EmailProcessingStatus.PendingHuman;
         await db.SaveChangesAsync();
-        var ops = new MailboxOperations(db, graph, config, settings, escalations, sync, NullLogger<MailboxOperations>.Instance);
+        var ops = Operations();
         await ops.RunAsync(default);
         await ops.RunAsync(default);
         Assert.Equal("HumanInspect", Assert.Single(db.OutlookSyncActions).FolderName);
@@ -144,7 +154,7 @@ public class MailSafetyTests : IDisposable
         await settings.SetAsync("automation.mode", "Automatic");
         await settings.SetAsync("operations.digestAt", DateTime.UtcNow.ToString("O"));
         var service = new ReconciliationService(db, graph, config, settings, NullLogger<ReconciliationService>.Instance);
-        var ops = new MailboxOperations(db, graph, config, settings, escalations, sync, NullLogger<MailboxOperations>.Instance);
+        var ops = Operations();
         graph.FailSync = true;
         for (int i = 0; i < 3; i++) await Assert.ThrowsAsync<HttpRequestException>(() => service.RunAsync(default));
         await ops.RunAsync(default);
@@ -153,6 +163,101 @@ public class MailSafetyTests : IDisposable
         graph.FailSync = false;
         await service.RunAsync(default);
         Assert.Equal("0", await settings.GetAsync("graph.failures"));
+    }
+
+    [Theory]
+    [InlineData("mailer-daemon@example.net", "SYSTEM_SENDER")]
+    [InlineData("newsletter@example.net", "SYSTEM_SENDER")]
+    [InlineData("blocked@example.net", "SUPPRESSION_LIST")]
+    [InlineData("blocked@example.org", "SUPPRESSION_LIST")]
+    [InlineData("colleague@example.org", "OWN_DOMAIN")]
+    [InlineData("passenger@example.net", "ATTACHMENT")]
+    public void SenderFiltersHavePriorityOverAttachments(string address, string reason)
+    {
+        email.SenderAddress = address;
+        email.HasAttachments = true;
+        var safety = MessageSafety.Evaluate(email, config.Value.Mailbox, new HashSet<string>
+            { "blocked@example.net", "blocked@example.org" });
+        Assert.Equal(reason, safety.Reason);
+        Assert.True(safety.Ignore);
+        Assert.Equal(reason is "OWN_DOMAIN" or "ATTACHMENT", safety.RequiresHumanReview);
+    }
+
+    [Fact]
+    public void SpamWithAttachmentIsIgnored()
+    {
+        email.HasAttachments = true;
+        email.SpamVerdict = "Spam";
+        var result = MessageSafety.Evaluate(email, config.Value.Mailbox, new HashSet<string>());
+        Assert.Equal("SPAM_SPAM", result.Reason);
+        Assert.False(result.RequiresHumanReview);
+    }
+
+    [Theory]
+    [InlineData("list-Unsubscribe", "<mailto:leave@example.org>", true)]
+    [InlineData("X-Autoreply", "yes", true)]
+    [InlineData("X-AutoRespond", "Auto-replied", true)]
+    [InlineData("X-Autoreply", "No", false)]
+    [InlineData("X-Autorespond", " false ", false)]
+    [InlineData("X-Autoreply", "0", false)]
+    [InlineData("List-Unsubscribe", "", false)]
+    public void AdditionalHeadersApplyBeforeAttachmentReview(string name, string value, bool automated)
+    {
+        var item = JsonSerializer.SerializeToElement(new { id = "test", internetMessageHeaders = new[] { new { name, value } } });
+        email.HasAttachments = true;
+        email.IsAutoGenerated = GraphMailboxClient.Map(item).HasAutomaticMailHeader;
+        var result = MessageSafety.Evaluate(email, config.Value.Mailbox, new HashSet<string>());
+        Assert.Equal(automated, result.IsAutoGenerated);
+        Assert.Equal(!automated, result.RequiresHumanReview);
+    }
+
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(false, 0)]
+    public async Task ShadowAlertsOnlyOnRepeatedFailuresAndNeverMovesMail(bool enabled, int alerts)
+    {
+        await settings.SetAsync("automation.mode", "Shadow");
+        email.ProcessingStatus = EmailProcessingStatus.PendingHuman;
+        var ops = Operations(enabled);
+        await settings.SetAsync("graph.failures", "2");
+        await ops.RunAsync(default);
+        Assert.Equal(0, graph.Digests);
+        await settings.SetAsync("graph.failures", "3");
+        await ops.RunAsync(default);
+        await ops.RunAsync(default);
+        Assert.Equal(alerts, graph.Digests);
+        Assert.Null(await settings.GetAsync("operations.digestAt"));
+        Assert.Equal(0, graph.FolderReads);
+        Assert.Empty(db.OutlookSyncActions);
+        await settings.SetAsync("graph.failures", "0");
+        await ops.RunAsync(default);
+        await settings.SetAsync("graph.failures", "3");
+        await ops.RunAsync(default);
+        Assert.Equal(alerts * 2, graph.Digests);
+    }
+
+    [Theory]
+    [InlineData(404, 1)]
+    [InlineData(403, 2)]
+    [InlineData(429, 2)]
+    [InlineData(500, 2)]
+    public async Task OnlyMissingMessagesStopFolderRecovery(int status, int expectedReads)
+    {
+        await settings.SetAsync("automation.mode", "Automatic");
+        email.ProcessingStatus = EmailProcessingStatus.PendingHuman;
+        email.Case!.Status = CaseStatus.PendingHuman;
+        await db.SaveChangesAsync();
+        graph.FolderError = (System.Net.HttpStatusCode)status;
+        var ops = Operations();
+        await ops.RunAsync(default);
+        await db.Entry(email).ReloadAsync();
+        Assert.Equal(status == 404 ? "GRAPH_MESSAGE_NOT_FOUND" : null, email.IgnoreReason);
+        email.FolderCheckedAt = DateTime.UtcNow.AddHours(-1);
+        await db.SaveChangesAsync();
+        await ops.RunAsync(default);
+        Assert.Equal(expectedReads, graph.FolderReads);
+        Assert.Equal(CaseStatus.PendingHuman, (await db.Cases.SingleAsync()).Status);
+        Assert.Empty(db.OutlookSyncActions);
     }
 
     [Fact]
@@ -267,7 +372,7 @@ public class MailSafetyTests : IDisposable
         reply.SendStatus = SendStatus.Sending;
         reply.SendStartedAt = DateTime.UtcNow.AddHours(-1);
         await db.SaveChangesAsync();
-        var ops = new MailboxOperations(db, graph, config, settings, escalations, sync, NullLogger<MailboxOperations>.Instance);
+        var ops = Operations();
         await ops.RunAsync(default);
         await ops.RunAsync(default);
         Assert.Equal(0, graph.Sent);
@@ -417,7 +522,14 @@ public class MailSafetyTests : IDisposable
         public Func<Task>? AfterDraft;
         public string Parent = "inbox";
         public Task<string> InboxIdAsync(CancellationToken ct) => Task.FromResult("inbox");
-        public Task<string?> GetParentFolderIdAsync(string id, CancellationToken ct) => Task.FromResult<string?>(Parent);
+        public int FolderReads;
+        public System.Net.HttpStatusCode? FolderError;
+        public Task<string?> GetParentFolderIdAsync(string id, CancellationToken ct)
+        {
+            FolderReads++;
+            if (FolderError is not null) throw new HttpRequestException("Folder lookup failed", null, FolderError);
+            return Task.FromResult<string?>(Parent);
+        }
         public async Task<string> CreateReplyDraftAsync(string id, string subject, string html, string[]? to, string[]? cc, string[]? bcc, CancellationToken ct)
         {
             Drafts++;
