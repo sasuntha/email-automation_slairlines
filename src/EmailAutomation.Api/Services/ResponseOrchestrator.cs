@@ -51,12 +51,18 @@ public class OutlookSyncService(AppDbContext db, IGraphMailboxClient graph, ILog
     {
         if (email.GraphMessageId.StartsWith("dev-", StringComparison.Ordinal)) return false;
         if (!graph.IsConfigured) throw new GraphNotConfiguredException();
-        if (email.IgnoreReason == MissingMessage) return true;
+        var missingIsFinal = email.CaseId is not null || email.ProcessingStatus == EmailProcessingStatus.PendingHuman;
+        if (email.IgnoreReason == MissingMessage)
+        {
+            if (missingIsFinal) return true;
+            // Recheck uncased mail replayed after an earlier 404.
+            email.IgnoreReason = null;
+        }
         string? parent;
         try { parent = await graph.GetParentFolderIdAsync(email.GraphMessageId, ct); }
-        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        catch (HttpRequestException ex) when (missingIsFinal && ex.StatusCode == System.Net.HttpStatusCode.NotFound)
         {
-            // Only a 404 on this specific message is terminal. Keep its human case open.
+            // New mail goes through the processor's bounded retry path instead.
             email.IgnoreReason = MissingMessage;
             return true;
         }

@@ -423,6 +423,67 @@ public class MailSafetyTests : IDisposable
         Assert.True(EmailProcessor.SafetySignals(email).Transactional);
     }
 
+    [Fact]
+    public async Task NewMailRetriesFolder404AndEscalatesAtDeliveryLimit()
+    {
+        await settings.SetAsync("automation.mode", "Automatic");
+        await settings.SetAsync("max.delivery.count", "2");
+        email.Case = null;
+        email.CaseId = null;
+        email.BodyText = null;
+        email.ProcessingStatus = EmailProcessingStatus.Processing;
+        graph.FolderError = System.Net.HttpStatusCode.NotFound;
+        var processor = Processor();
+        await processor.ProcessAsync(email, "test", default);
+        await db.Entry(email).ReloadAsync();
+        Assert.Equal(EmailProcessingStatus.Queued, email.ProcessingStatus);
+        Assert.Null(email.IgnoreReason);
+        Assert.Equal(1, email.Attempts);
+        Assert.Empty(db.HumanEscalations);
+
+        email.ProcessingStatus = EmailProcessingStatus.Processing;
+        await processor.ProcessAsync(email, "test", default);
+        Assert.Equal(2, graph.FolderReads);
+        Assert.Equal(EmailProcessingStatus.Failed, email.ProcessingStatus);
+        Assert.Single(db.HumanEscalations);
+    }
+
+    [Fact]
+    public async Task ReplayOfUncasedMissingMailRechecksInbox()
+    {
+        var replay = new Email { GraphMessageId = "replay", IgnoreReason = "GRAPH_MESSAGE_NOT_FOUND",
+            ProcessingStatus = EmailProcessingStatus.Processing };
+        Assert.False(await sync.IsOutsideInboxAsync(replay, default));
+        Assert.Null(replay.IgnoreReason);
+        Assert.Equal(1, graph.FolderReads);
+    }
+
+    [Theory]
+    [InlineData(true, EmailProcessingStatus.Processing)]
+    [InlineData(false, EmailProcessingStatus.PendingHuman)]
+    public async Task MissingMailWithCaseOrPendingReviewStopsLookup(bool hasCase, EmailProcessingStatus status)
+    {
+        var item = new Email { GraphMessageId = "missing", CaseId = hasCase ? 1 : null, ProcessingStatus = status };
+        graph.FolderError = System.Net.HttpStatusCode.NotFound;
+        Assert.True(await sync.IsOutsideInboxAsync(item, default));
+        Assert.Equal("GRAPH_MESSAGE_NOT_FOUND", item.IgnoreReason);
+        Assert.True(await sync.IsOutsideInboxAsync(item, default));
+        Assert.Equal(1, graph.FolderReads);
+    }
+
+    private EmailProcessor Processor()
+    {
+        var history = new HistoryService(db);
+        var ai = Options.Create(new AiOptions());
+        var automation = Options.Create(new AutomationOptions());
+        var embeddings = new EmbeddingService(db, new NullEmbeddingProvider(), ai, NullLogger<EmbeddingService>.Instance);
+        return new EmailProcessor(db, graph, settings, new SuppressionService(db), cases,
+            new AiServiceLayer(db, new RulesClassificationProvider(), ai),
+            new FaqMatchingService(db, embeddings, automation), new DecisionEngine(db, settings, automation),
+            escalations, sender, sync, history, new FileBodyStore(Options.Create(new StorageOptions { Root = Path.GetTempPath() })),
+            config, NullLogger<EmailProcessor>.Instance);
+    }
+
     [Theory]
     [InlineData("Shadow")]
     [InlineData("Automatic")]
@@ -432,16 +493,7 @@ public class MailSafetyTests : IDisposable
         graph.Parent = "human";
         email.BodyText = null;
         email.ProcessingStatus = EmailProcessingStatus.Processing;
-        var history = new HistoryService(db);
-        var ai = Options.Create(new AiOptions());
-        var automation = Options.Create(new AutomationOptions());
-        var embeddings = new EmbeddingService(db, new NullEmbeddingProvider(), ai, NullLogger<EmbeddingService>.Instance);
-        var processor = new EmailProcessor(db, graph, settings, new SuppressionService(db), cases,
-            new AiServiceLayer(db, new RulesClassificationProvider(), ai),
-            new FaqMatchingService(db, embeddings, automation), new DecisionEngine(db, settings, automation),
-            escalations, sender, sync, history, new FileBodyStore(Options.Create(new StorageOptions { Root = Path.GetTempPath() })),
-            config, NullLogger<EmailProcessor>.Instance);
-        await processor.ProcessAsync(email, "test", default);
+        await Processor().ProcessAsync(email, "test", default);
         Assert.Equal(EmailProcessingStatus.ManuallyHandled, email.ProcessingStatus);
         Assert.Equal(0, graph.BodyReads);
         Assert.Empty(db.AiProcessingLogs);
