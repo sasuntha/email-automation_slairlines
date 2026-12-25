@@ -56,7 +56,7 @@ ASP.NET Core webhook ──► transactional outbox ──► database-backed du
 ### Prerequisites
 
 - .NET 8 SDK
-- Node.js 20+ and npm
+- Node.js 22.22.3+ on the 22.x line, 24.15.0+ on the 24.x line, or 26+ and npm
 - SQL Server 2019+ (or use SQLite for a local demo)
 - A Microsoft 365 app registration with `Mail.Read`, `Mail.Send`, `Mail.ReadWrite` (application permissions) restricted to the monitored mailbox
 - An approved AI provider key (Azure OpenAI or OpenAI-compatible)
@@ -85,14 +85,28 @@ The rules classifier is deterministic and intended only for local pipeline testi
 
 ### 2. Create the database
 
-The API applies EF Core migrations automatically on startup. To apply them manually:
+The API applies EF Core migrations automatically on startup. For a new database, leave the Graph credentials blank during the first startup so you can verify the automation mode before connecting Outlook. To apply SQL Server migrations manually in a development environment:
 
 ```bash
 dotnet tool restore
 dotnet ef database update --project src/EmailAutomation.Api
 ```
 
-### 3. Run the API
+### 3. Check the mailbox configuration and run the API
+
+For a trial, select **Shadow** in Automation Controls before adding Graph credentials. The mode is stored in the database and survives restarts. With valid credentials, Inbox polling starts even if the webhook URL is empty. Set `Dev__AllowInbound=false` for a connected mailbox.
+
+Use the application client ID and the client secret **value**. Set `Graph__ClientState` to a unique random secret of up to 128 characters. Route a public HTTPS URL ending in `/api/webhooks/microsoft-graph` to the webhook. Keep the development portal and other development routes private.
+
+With an initialized database, run this from the repository root after editing `.env`.
+
+```powershell
+dotnet run --project src/EmailAutomation.Api -- --check-config
+```
+
+This command checks the database, reports the persisted mode, checks required settings and reads the Inbox folder ID when credentials are present. It exits before migrations, seeding, subscriptions or workers. A nonzero exit means a check failed. A successful check still requires a running app to verify webhook delivery. It does not call the AI model, move mail or send replies.
+
+Start the local API with either command below.
 
 ```bash
 ./scripts/dev-api.sh
@@ -100,7 +114,9 @@ dotnet ef database update --project src/EmailAutomation.Api
 dotnet run --project src/EmailAutomation.Api
 ```
 
-The API listens on `http://127.0.0.1:5099`. Swagger is at `http://127.0.0.1:5099/swagger` in development.
+The local launch profile uses Development on `http://127.0.0.1:5099`. Swagger is at `http://127.0.0.1:5099/swagger` in development. For production use the published app or `--no-launch-profile` with production environment and Entra settings.
+
+After the workers start, check `http://127.0.0.1:5099/api/health` for `outlookReady: true`. This requires an active subscription and recent successful delta sync. In Shadow, use a new test email to verify ingestion, classification and the decision history before enabling mailbox changes.
 
 ### 4. Run the portal
 

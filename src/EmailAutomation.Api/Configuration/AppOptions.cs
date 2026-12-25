@@ -14,6 +14,16 @@ public class GraphOptions
     public string BaseUrl { get; set; } = "https://graph.microsoft.com/v1.0";
     public string? SubscriptionResource { get; set; }
     public int SubscriptionLifetimeHours { get; set; } = 60;
+
+    internal bool HasCredentials => new[] { TenantId, ClientId, ClientSecret, Mailbox }
+        .All(value => !string.IsNullOrWhiteSpace(value));
+
+    internal bool HasClientState => !string.IsNullOrWhiteSpace(ClientState) && ClientState.Length <= 128 &&
+        !ClientState.StartsWith("CHANGE_ME", StringComparison.OrdinalIgnoreCase);
+
+    internal bool HasWebhookUrl => Uri.TryCreate(NotificationUrl, UriKind.Absolute, out var url) &&
+        url.Scheme == Uri.UriSchemeHttps && !url.IsLoopback && url.Host != "your-host.example.com" &&
+        string.IsNullOrEmpty(url.Fragment) && string.IsNullOrEmpty(url.UserInfo);
 }
 
 public class AiOptions

@@ -51,10 +51,7 @@ public class GraphMailboxClient(HttpClient http, IOptions<GraphOptions> options)
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
     private readonly Dictionary<string, string> _folderIds = new(StringComparer.OrdinalIgnoreCase);
 
-    public bool IsConfigured => !string.IsNullOrWhiteSpace(_options.TenantId) &&
-                                !string.IsNullOrWhiteSpace(_options.ClientId) &&
-                                !string.IsNullOrWhiteSpace(_options.ClientSecret) &&
-                                !string.IsNullOrWhiteSpace(_options.Mailbox);
+    public bool IsConfigured => _options.HasCredentials;
 
     private string Base => _options.BaseUrl.TrimEnd('/');
     private string Mailbox => Uri.EscapeDataString(_options.Mailbox);

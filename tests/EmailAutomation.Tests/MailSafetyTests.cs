@@ -83,6 +83,72 @@ public class MailSafetyTests : IDisposable
     }
 
     [Fact]
+    public async Task ExampleClientStateCannotActivateOrAcceptNotifications()
+    {
+        config.Value.ClientState = "CHANGE_ME_RANDOM";
+        await new SubscriptionService(db, graph, config).RunAsync(default);
+        Assert.Equal(0, graph.Subscriptions);
+        using var payload = JsonDocument.Parse("""[{"clientState":"CHANGE_ME_RANDOM","resourceData":{"id":"fake"}}]""");
+        var service = new WebhookNotificationService(db, config, NullLogger<WebhookNotificationService>.Instance);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => service.HandleAsync(payload.RootElement, default));
+        Assert.Empty(db.OutboxMessages);
+    }
+
+    [Theory]
+    [InlineData("http://mail.example.org/notify")]
+    [InlineData("https://your-host.example.com/api/webhooks/microsoft-graph")]
+    [InlineData("https://localhost/notify")]
+    public async Task InvalidWebhookUrlDoesNotStartSubscription(string url)
+    {
+        config.Value.NotificationUrl = url;
+        await new SubscriptionService(db, graph, config).RunAsync(default);
+        Assert.Equal(0, graph.Subscriptions);
+    }
+
+    [Theory]
+    [InlineData("Shadow", EmailProcessingStatus.Held, 0)]
+    [InlineData("HumanApprovedDrafts", EmailProcessingStatus.PendingHuman, 1)]
+    [InlineData("Automatic", EmailProcessingStatus.PendingHuman, 1)]
+    public async Task WebhookMailRecoversFromInitial404AndRoutesOnce(string mode, EmailProcessingStatus expected, int moves)
+    {
+        await DbInitializer.SeedAsync(db);
+        await settings.SetAsync("automation.mode", mode);
+        using var payload = JsonDocument.Parse("""[{"clientState":"state","resourceData":{"id":"new"}}]""");
+        var service = new WebhookNotificationService(db, config, NullLogger<WebhookNotificationService>.Instance);
+        Assert.Equal(1, await service.HandleAsync(payload.RootElement, default));
+        var item = await db.Emails.SingleAsync(e => e.GraphMessageId == "new");
+        var processor = Processor();
+        graph.FolderError = System.Net.HttpStatusCode.NotFound;
+        item.ProcessingStatus = EmailProcessingStatus.Processing;
+        await processor.ProcessAsync(item, "test", default);
+        Assert.Equal(EmailProcessingStatus.Queued, item.ProcessingStatus);
+        Assert.Equal(0, graph.BodyReads);
+        graph.FolderError = null;
+        graph.Message = new GraphMessage("new", "new-thread", null, null, null, "test@example.net",
+            null, config.Value.Mailbox, "Baggage", "How much checked baggage is allowed?", DateTime.UtcNow, false);
+        try
+        {
+            item.ProcessingStatus = EmailProcessingStatus.Processing;
+            await processor.ProcessAsync(item, "test", default);
+            Assert.Equal(expected, item.ProcessingStatus);
+            Assert.Equal("Rules", item.Classification?.ModelName);
+            var usage = Assert.Single(db.AiProcessingLogs);
+            Assert.Equal("Rules", usage.ModelName);
+            Assert.Equal(0m, usage.EstimatedCost);
+            Assert.Single(db.ReplyDecisions);
+            Assert.Equal(0, await service.HandleAsync(payload.RootElement, default));
+            await sync.ProcessPendingAsync(10, default);
+            Assert.Equal(moves, graph.Moves);
+            Assert.Equal(moves, await db.HumanEscalations.CountAsync());
+            Assert.Empty(db.OutgoingReplies);
+        }
+        finally
+        {
+            if (item.BodyReference is not null) File.Delete(Path.Combine(Path.GetTempPath(), item.BodyReference));
+        }
+    }
+
+    [Fact]
     public async Task DeltaSkipsOldMailAndDeduplicates()
     {
         var service = new ReconciliationService(db, graph, config, settings, NullLogger<ReconciliationService>.Instance);
@@ -599,7 +665,12 @@ public class MailSafetyTests : IDisposable
             GraphMessage Item(string id, int days) => new(id, "", null, null, null, "", null, "", "", "", DateTime.UtcNow.AddDays(days), false);
             return Task.FromResult(new GraphDeltaPage([Item("old",-1),Item("new",1)], null, "cursor"));
         }
-        public Task<GraphMessage> GetMessageAsync(string id, CancellationToken ct) { BodyReads++; throw new InvalidOperationException(); }
+        public GraphMessage? Message;
+        public Task<GraphMessage> GetMessageAsync(string id, CancellationToken ct)
+        {
+            BodyReads++;
+            return Task.FromResult(Message ?? throw new InvalidOperationException());
+        }
         public Task<bool> DraftExistsAsync(string id, CancellationToken ct) => throw new NotImplementedException();
         public Task<GraphMessage?> FindSentAsync(string id, string subject, string recipient, CancellationToken ct) =>
             Task.FromResult<GraphMessage?>(new GraphMessage(SentId, id, null, null, null, "", null, recipient, subject, "", DateTime.UtcNow, false));

@@ -16,6 +16,8 @@ using Microsoft.Extensions.Options;
 LoadEnv(Directory.GetCurrentDirectory());
 
 var builder = WebApplication.CreateBuilder(args);
+var checkConfig = args.Contains("--check-config");
+if (checkConfig) builder.Logging.AddFilter("System.Net.Http.HttpClient", LogLevel.Warning);
 
 builder.Services.AddOptions<GraphOptions>().Bind(builder.Configuration.GetSection(GraphOptions.SectionName)).ValidateDataAnnotations();
 builder.Services.AddOptions<AiOptions>().Bind(builder.Configuration.GetSection(AiOptions.SectionName));
@@ -24,14 +26,18 @@ builder.Services.AddOptions<AuthOptions>().Bind(builder.Configuration.GetSection
 builder.Services.AddOptions<AutomationOptions>().Bind(builder.Configuration.GetSection(AutomationOptions.SectionName));
 
 var provider = builder.Configuration["Database:Provider"] ?? "SqlServer";
+var sqlite = provider.Equals("Sqlite", StringComparison.OrdinalIgnoreCase);
+if (!sqlite && !provider.Equals("SqlServer", StringComparison.OrdinalIgnoreCase))
+    throw new InvalidOperationException("Database__Provider must be SqlServer or Sqlite.");
 var connectionString = builder.Configuration.GetConnectionString("Default")
     ?? builder.Configuration["SQLSERVER_CONNECTION_STRING"]
-    ?? "Server=(localdb)\\MSSQLLocalDB;Database=EmailAutomation;Trusted_Connection=True;MultipleActiveResultSets=true;TrustServerCertificate=True";
+    ?? (sqlite ? "Data Source=email-automation.db" :
+        "Server=(localdb)\\MSSQLLocalDB;Database=EmailAutomation;Trusted_Connection=True;MultipleActiveResultSets=true;TrustServerCertificate=True");
 
 builder.Services.AddDbContext<AppDbContext>(options =>
 {
-    if (provider.Equals("Sqlite", StringComparison.OrdinalIgnoreCase))
-        options.UseSqlite(connectionString ?? "Data Source=email-automation.db");
+    if (sqlite)
+        options.UseSqlite(connectionString);
     else
         options.UseSqlServer(connectionString, sql => sql.EnableRetryOnFailure());
 });
@@ -146,6 +152,13 @@ builder.Services.ConfigureHttpJsonOptions(options => options.SerializerOptions.P
 
 var app = builder.Build();
 
+if (checkConfig)
+{
+    using var scope = app.Services.CreateScope();
+    Environment.ExitCode = await ConfigurationCheck.RunAsync(scope.ServiceProvider);
+    return;
+}
+
 app.UseCors("portal");
 app.UseAuthentication();
 app.UseAuthorization();
@@ -159,11 +172,28 @@ if (app.Environment.IsDevelopment())
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-    if (provider.Equals("Sqlite", StringComparison.OrdinalIgnoreCase))
+    if (sqlite)
+    {
+        var file = new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder(connectionString).DataSource;
+        if (Path.GetDirectoryName(file) is { Length: > 0 } folder && !file.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+            Directory.CreateDirectory(folder);
         await db.Database.EnsureCreatedAsync();
+    }
     else
         await db.Database.MigrateAsync();
     await DbInitializer.SeedAsync(db);
+    var graph = scope.ServiceProvider.GetRequiredService<IOptions<GraphOptions>>().Value;
+    if (graph.HasCredentials)
+    {
+        var settings = scope.ServiceProvider.GetRequiredService<SettingsService>();
+        // Record the cutoff before accepting webhooks, not at the first delayed delta poll.
+        if (await settings.GetAsync("graph.goLiveUtc") is null)
+            await settings.SetAsync("graph.goLiveUtc", DateTime.UtcNow.ToString("O"), "startup");
+        if (!graph.HasWebhookUrl || !graph.HasClientState)
+            app.Logger.LogWarning("Graph polling is enabled without a usable webhook. Check Graph__NotificationUrl and Graph__ClientState.");
+        if (!await settings.IsShadowAsync())
+            app.Logger.LogWarning("Graph is running outside Shadow mode. Mailbox changes are enabled.");
+    }
 }
 
 app.MapGet("/api/admin/session", (ClaimsPrincipal user) => Results.Ok(new
@@ -179,10 +209,8 @@ app.MapGet("/api/health", async (AppDbContext db, IOptions<GraphOptions> graph, 
     var processing = await db.Emails.CountAsync(e => e.ProcessingStatus == EmailAutomation.Domain.EmailProcessingStatus.Processing);
     var pendingReplies = await db.OutgoingReplies.CountAsync(r => r.SendStatus == EmailAutomation.Domain.SendStatus.Pending);
     var subscription = await db.WebhookSubscriptions.OrderByDescending(s => s.Id).FirstOrDefaultAsync();
-    var credentials = new[] { graph.Value.TenantId, graph.Value.ClientId, graph.Value.ClientSecret, graph.Value.Mailbox }
-        .All(s => !string.IsNullOrWhiteSpace(s));
-    var webhookConfigured = Uri.TryCreate(graph.Value.NotificationUrl, UriKind.Absolute, out var url) &&
-        url.Scheme == Uri.UriSchemeHttps && !string.IsNullOrWhiteSpace(graph.Value.ClientState);
+    var credentials = graph.Value.HasCredentials;
+    var webhookConfigured = graph.Value.HasWebhookUrl && graph.Value.HasClientState;
     var lastDeltaSuccess = await db.SystemSettings.Where(s => s.Key == "graph.lastSuccess").Select(s => s.Value).FirstOrDefaultAsync();
     int.TryParse(await db.SystemSettings.Where(s => s.Key == "graph.failures").Select(s => s.Value).FirstOrDefaultAsync(), out var deltaFailures);
     var outlookReady = credentials && webhookConfigured && subscription?.Status == "Active" &&
@@ -228,8 +256,9 @@ app.MapPost("/api/webhooks/microsoft-graph", async (HttpRequest request, Webhook
 
 app.MapPost("/api/dev/inbound", async (DevInboundRequest body, DevIngestionService ingestion, IOptions<GraphOptions> graph, IConfiguration config, HttpContext http) =>
 {
-    if (!app.Environment.IsDevelopment()) return Results.NotFound();
-    if (graph.Value is { TenantId: not "", Mailbox: not "" } && !config.GetValue<bool>("Dev:AllowInbound"))
+    if (!app.Environment.IsDevelopment() || http.Connection.RemoteIpAddress is not { } ip ||
+        !System.Net.IPAddress.IsLoopback(ip)) return Results.NotFound();
+    if (graph.Value.HasCredentials && !config.GetValue<bool>("Dev:AllowInbound"))
         return Results.NotFound();
     if (string.IsNullOrWhiteSpace(body.Sender) || !body.Sender.Contains('@'))
         return Results.BadRequest(new { error = new { code = "VALIDATION_FAILED", message = "A valid sender address is required." } });
@@ -254,7 +283,7 @@ static void LoadEnv(string contentRoot)
         var envPath = Path.Combine(directory.FullName, ".env");
         if (File.Exists(envPath))
         {
-            DotNetEnv.Env.Load(envPath, new DotNetEnv.LoadOptions(true));
+            DotNetEnv.Env.Load(envPath, new DotNetEnv.LoadOptions(clobberExistingVars: false));
             return;
         }
     }

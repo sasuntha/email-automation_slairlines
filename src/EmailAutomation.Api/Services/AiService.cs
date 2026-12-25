@@ -170,7 +170,7 @@ public class RulesClassificationProvider : IClassificationProvider
             urgency = urgent ? "urgent" : "normal",
             travelWithinWindow = urgent
         });
-        return Task.FromResult(new ProviderResult(json, userContent.Length / 4, 120, null));
+        return Task.FromResult(new ProviderResult(json, 0, 0, null));
     }
 
     private static string DetectLanguage(string text)
@@ -184,6 +184,7 @@ public class RulesClassificationProvider : IClassificationProvider
 public class AiServiceLayer(AppDbContext db, IClassificationProvider provider, Microsoft.Extensions.Options.IOptions<AiOptions> options)
 {
     private readonly AiOptions _options = options.Value;
+    private string ModelName => provider is RulesClassificationProvider ? "Rules" : _options.Model;
     private readonly SemaphoreSlim _concurrency = new(options.Value.MaxConcurrency, options.Value.MaxConcurrency);
     private readonly object _lock = new();
     private readonly Queue<DateTime> _requests = new();
@@ -401,7 +402,7 @@ public class AiServiceLayer(AppDbContext db, IClassificationProvider provider, M
         var cost = input / 1_000_000m * _options.InputPricePerMillion + output / 1_000_000m * _options.OutputPricePerMillion;
         db.AiProcessingLogs.Add(new AiProcessingLog
         {
-            EmailId = emailId, Operation = AiOperation.Classify, ModelName = _options.Model,
+            EmailId = emailId, Operation = AiOperation.Classify, ModelName = ModelName,
             PromptVersion = _options.PromptVersion, InputTokens = input, OutputTokens = output,
             EstimatedCost = cost, LatencyMs = latency, Outcome = outcome,
             ErrorCode = error?.Length > 80 ? error[..80] : error, RedactionApplied = redacted
@@ -425,7 +426,7 @@ public class AiServiceLayer(AppDbContext db, IClassificationProvider provider, M
             email.Classification.TravelWithinWindow = result.TravelWithinWindow;
             email.Classification.ConfidenceScore = result.Confidence;
             email.Classification.LanguageConfidence = result.LanguageConfidence;
-            email.Classification.ModelName = _options.Model;
+            email.Classification.ModelName = ModelName;
             email.Classification.PromptVersion = _options.PromptVersion;
         }
         else
@@ -437,7 +438,7 @@ public class AiServiceLayer(AppDbContext db, IClassificationProvider provider, M
                 MultipleIntents = result.MultipleIntents, HumanReviewSignal = result.HumanReviewSignal,
                 SensitiveContent = result.SensitiveContent, RequestsTransaction = result.RequestsTransaction,
                 TravelWithinWindow = result.TravelWithinWindow, ConfidenceScore = result.Confidence,
-                LanguageConfidence = result.LanguageConfidence, ModelName = _options.Model, PromptVersion = _options.PromptVersion
+                LanguageConfidence = result.LanguageConfidence, ModelName = ModelName, PromptVersion = _options.PromptVersion
             };
         }
         await db.SaveChangesAsync(ct);

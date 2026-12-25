@@ -25,7 +25,7 @@ public class WebhookNotificationService(AppDbContext db, IOptions<GraphOptions> 
         {
             try
             {
-                if (string.IsNullOrWhiteSpace(graph.Value.ClientState) || Field(value, "clientState") != graph.Value.ClientState)
+                if (!graph.Value.HasClientState || Field(value, "clientState") != graph.Value.ClientState)
                 {
                     invalid = true;
                     continue;
@@ -157,7 +157,7 @@ public class SubscriptionService(AppDbContext db, IGraphMailboxClient graph, IOp
 {
     public async Task RunAsync(CancellationToken ct, string? kind = null, string? subscriptionId = null)
     {
-        if (!graph.IsConfigured || string.IsNullOrWhiteSpace(graphOptions.Value.ClientState) || string.IsNullOrWhiteSpace(graphOptions.Value.NotificationUrl)) return;
+        if (!graph.IsConfigured || !graphOptions.Value.HasClientState || !graphOptions.Value.HasWebhookUrl) return;
 
         await SubscriptionGate.WaitAsync(ct);
         try { await MaintainAsync(kind, subscriptionId, ct); }
